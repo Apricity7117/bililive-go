@@ -14,6 +14,7 @@ import (
 
 	"github.com/bililive-go/bililive-go/src/pipeline"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/sidecar"
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
 	"github.com/bililive-go/bililive-go/src/tools"
 )
@@ -243,15 +244,10 @@ func (s *BurnSubtitlesStage) Execute(ctx *pipeline.PipelineContext, input []pipe
 	return output, nil
 }
 
-// findAssFile 查找与视频文件同名的 .ass 字幕文件
+// findAssFile 查找视频在 danmaku/ 目录下精确同基名的 .ass 字幕文件。
+// 共享 sidecar.FindAssFile 规则，与批量烧录预检查保持一致。
 func (s *BurnSubtitlesStage) findAssFile(videoPath string) string {
-	ext := strings.ToLower(filepath.Ext(videoPath))
-	base := strings.TrimSuffix(videoPath, ext)
-	assPath := base + ".ass"
-	if _, err := os.Stat(assPath); err == nil {
-		return assPath
-	}
-	return ""
+	return sidecar.FindAssFile(videoPath)
 }
 
 // escapeAssPath 转义 ASS 文件路径，用于 FFmpeg 的 ass 滤镜

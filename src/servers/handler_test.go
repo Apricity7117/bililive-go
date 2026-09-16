@@ -77,6 +77,7 @@ func TestGetFileInfoAssociatesRootSidecarsWithPartVideo(t *testing.T) {
 	cfg.OutPutPath = tmpDir
 	configs.SetCurrentConfig(cfg)
 
+	// 旧同目录布局不再建立侧车关联。
 	req := httptest.NewRequest("GET", "/api/file-info/", nil)
 	req = mux.SetURLVars(req, map[string]string{"path": ""})
 	resp := httptest.NewRecorder()
@@ -91,22 +92,112 @@ func TestGetFileInfoAssociatesRootSidecarsWithPartVideo(t *testing.T) {
 		} `json:"files"`
 	}
 	assert.NoError(t, json.Unmarshal(resp.Body.Bytes(), &payload))
-	if assert.Len(t, payload.Files, 1) {
-		assert.Equal(t, "record_PART000.flv", payload.Files[0].Name)
-		assert.Equal(t, "record.ass", payload.Files[0].SubtitleFile)
-		assert.ElementsMatch(t, []string{"record.ass", "record.xml"}, payload.Files[0].DanmakuFiles)
+	// 旧同目录布局：videos/ 目录不存在（根目录浏览），ASS/XML 作为普通文件列出，
+	// 视频条目不挂侧车关联。
+	if assert.Len(t, payload.Files, 3) {
+		for _, f := range payload.Files {
+			if f.Name == "record_PART000.flv" {
+				assert.Empty(t, f.SubtitleFile)
+				assert.Empty(t, f.DanmakuFiles)
+			}
+		}
 	}
+}
+
+func TestGetFileInfoAssociatesVideoLayoutSidecars(t *testing.T) {
+	tmpDir := t.TempDir()
+	roomDir := filepath.Join(tmpDir, "bili", "up")
+	assert.NoError(t, os.MkdirAll(filepath.Join(roomDir, "videos"), 0755))
+	assert.NoError(t, os.MkdirAll(filepath.Join(roomDir, "danmaku"), 0755))
+	for _, name := range []string{"record.flv", "record_PART000.flv"} {
+		assert.NoError(t, os.WriteFile(filepath.Join(roomDir, "videos", name), []byte("video"), 0644))
+	}
+	for _, name := range []string{"record.ass", "record.xml", "record_PART000.ass"} {
+		assert.NoError(t, os.WriteFile(filepath.Join(roomDir, "danmaku", name), []byte("data"), 0644))
+	}
+	cfg := configs.NewConfig()
+	cfg.OutPutPath = tmpDir
+	configs.SetCurrentConfig(cfg)
+
+	req := httptest.NewRequest("GET", "/api/file-info/", nil)
+	req = mux.SetURLVars(req, map[string]string{"path": "bili/up/videos"})
+	resp := httptest.NewRecorder()
+	getFileInfo(resp, req)
+
+	assert.Equal(t, 200, resp.Code)
+	var payload struct {
+		Files []struct {
+			Name         string   `json:"name"`
+			SubtitleFile string   `json:"subtitle_file"`
+			DanmakuFiles []string `json:"danmaku_files"`
+		} `json:"files"`
+	}
+	assert.NoError(t, json.Unmarshal(resp.Body.Bytes(), &payload))
+	assert.Len(t, payload.Files, 2)
+
+	byName := map[string]struct {
+		SubtitleFile string
+		DanmakuFiles []string
+	}{}
+	for _, f := range payload.Files {
+		byName[f.Name] = struct {
+			SubtitleFile string
+			DanmakuFiles []string
+		}{f.SubtitleFile, f.DanmakuFiles}
+	}
+	record := byName["record.flv"]
+	assert.Equal(t, "bili/up/danmaku/record.ass", record.SubtitleFile)
+	assert.ElementsMatch(t, []string{"bili/up/danmaku/record.ass", "bili/up/danmaku/record.xml"}, record.DanmakuFiles)
+
+	part := byName["record_PART000.flv"]
+	assert.Equal(t, "bili/up/danmaku/record_PART000.ass", part.SubtitleFile, "PART 视频自身基名侧车优先作为字幕")
+	assert.ElementsMatch(t, []string{"bili/up/danmaku/record_PART000.ass", "bili/up/danmaku/record.ass", "bili/up/danmaku/record.xml"}, part.DanmakuFiles)
 }
 
 func TestRemoveDanmakuSidecarsIncludesPartRoot(t *testing.T) {
 	tmpDir := t.TempDir()
+	// 旧同目录布局：不删除任何文件（严格新布局边界）。
 	partVideo := filepath.Join(tmpDir, "record_PART000.flv")
 	for _, name := range []string{"record_PART000.ass", "record_PART000.xml", "record.ass", "record.xml"} {
 		assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, name), []byte("data"), 0644))
 	}
-
 	removeDanmakuSidecars(partVideo)
 	for _, name := range []string{"record_PART000.ass", "record_PART000.xml", "record.ass", "record.xml"} {
-		assert.NoFileExists(t, filepath.Join(tmpDir, name))
+		assert.FileExists(t, filepath.Join(tmpDir, name), "旧同目录布局文件不应被触碰")
+	}
+
+	// 新布局：删除完整关联侧车（含 PART 根基名）。
+	root := t.TempDir()
+	roomDir := filepath.Join(root, "room")
+	assert.NoError(t, os.MkdirAll(filepath.Join(roomDir, "videos"), 0755))
+	assert.NoError(t, os.MkdirAll(filepath.Join(roomDir, "danmaku"), 0755))
+	for _, name := range []string{"record_PART000.ass", "record_PART000.xml", "record.ass", "record.xml"} {
+		assert.NoError(t, os.WriteFile(filepath.Join(roomDir, "danmaku", name), []byte("data"), 0644))
+	}
+	partVideo = filepath.Join(roomDir, "videos", "record_PART000.flv")
+	removeDanmakuSidecars(partVideo)
+	for _, name := range []string{"record_PART000.ass", "record_PART000.xml", "record.ass", "record.xml"} {
+		assert.NoFileExists(t, filepath.Join(roomDir, "danmaku", name))
+	}
+}
+
+func TestSyncDanmakuSidecarsRenamesExactBaseOnly(t *testing.T) {
+	root := t.TempDir()
+	roomDir := filepath.Join(root, "room")
+	assert.NoError(t, os.MkdirAll(filepath.Join(roomDir, "videos"), 0755))
+	assert.NoError(t, os.MkdirAll(filepath.Join(roomDir, "danmaku"), 0755))
+	// record_PART000.flv 与 record_PART001.flv 共享根基名 record 侧车。
+	for _, name := range []string{"record_PART000.ass", "record.ass"} {
+		assert.NoError(t, os.WriteFile(filepath.Join(roomDir, "danmaku", name), []byte("data"), 0644))
+	}
+
+	syncDanmakuSidecars(
+		filepath.Join(roomDir, "videos", "record_PART000.flv"),
+		filepath.Join(roomDir, "videos", "record_PART000_renamed.flv"),
+	)
+	assert.FileExists(t, filepath.Join(roomDir, "danmaku", "record_PART000_renamed.ass"), "精确同基名侧车应被重命名")
+	assert.FileExists(t, filepath.Join(roomDir, "danmaku", "record.ass"), "共享根基名弹幕不应被重命名")
+	if _, err := os.Stat(filepath.Join(roomDir, "danmaku", "record_PART000.ass")); err == nil {
+		t.Fatal("旧精确侧车应已重命名")
 	}
 }

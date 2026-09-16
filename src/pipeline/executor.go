@@ -314,21 +314,29 @@ func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 // allFiles: 原始文件列表（含已删除的视频），用于确定扫描目录
 // keptFiles: 保留的文件列表，用于检查 Pipeline 内的 .ass 文件
 func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []FileInfo) []FileInfo {
-	// 从原始文件列表收集所有视频文件目录（即使视频已被删除）
-	videoBaseNames := map[string]bool{}
-	dirs := map[string]bool{}
+	// 从原始文件列表收集所有新布局视频（即使视频已被删除），
+	// 通过 DanmakuDir 映射到其兄弟 danmaku/ 目录。
+	videoBaseNames := map[string]bool{} // key: danmaku dir + sidecar base
+	dmDirs := map[string]bool{}         // 需要扫描的 danmaku 目录
 	for _, f := range allFiles {
-		if sidecar.IsVideo(f.Path) {
-			dir := filepath.Dir(f.Path)
-			base := sidecar.Base(f.Path)
-			videoBaseNames[filepath.Join(dir, base)] = true
-			dirs[dir] = true
+		if !sidecar.IsVideo(f.Path) {
+			continue
 		}
+		dmDir := sidecar.DanmakuDir(f.Path)
+		if dmDir == "" {
+			continue // 非新布局视频不做跨目录清理
+		}
+		base := sidecar.Base(f.Path)
+		videoBaseNames[filepath.Join(dmDir, base)] = true
+		dmDirs[dmDir] = true
 	}
 
-	// 扫描目录中的 ASS/XML 文件
+	// 扫描 danmaku 目录中的 ASS/XML 文件
 	// 通过视频基名匹配判断侧车是否属于本任务，避免误删其他任务或用户放置的文件。
-	for dir := range dirs {
+	for dir := range dmDirs {
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
@@ -346,8 +354,11 @@ func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []File
 			base := sidecar.Base(entry.Name())
 			associated := false
 			for videoKey := range videoBaseNames {
+				if filepath.Dir(videoKey) != dir {
+					continue
+				}
 				videoBase := sidecar.Base(videoKey)
-				if filepath.Dir(videoKey) == dir && (sidecar.AssociatedBase(videoBase, base) || sidecar.IsPartBase(base, videoBase)) {
+				if sidecar.AssociatedBase(videoBase, base) || sidecar.IsPartBase(base, videoBase) {
 					associated = true
 					break
 				}
@@ -355,8 +366,8 @@ func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []File
 			if !associated {
 				continue // 基名不匹配任何本任务视频，跳过
 			}
-			// 检查磁盘上是否有同名视频文件
-			hasVideo := sidecar.HasVideoForBase(dir, base)
+			// 检查 videos/ 磁盘上是否有同名视频文件
+			hasVideo := sidecar.HasVideoForBase(sidecar.VideoDir(assPath), base)
 			if !hasVideo {
 				if err := os.Remove(assPath); err != nil {
 					if !os.IsNotExist(err) {
@@ -381,8 +392,11 @@ func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []File
 			base := sidecar.Base(f.Path)
 			associated := false
 			for videoKey := range videoBaseNames {
+				if filepath.Dir(videoKey) != dir {
+					continue
+				}
 				videoBase := sidecar.Base(videoKey)
-				if filepath.Dir(videoKey) == dir && (sidecar.AssociatedBase(videoBase, base) || sidecar.IsPartBase(base, videoBase)) {
+				if sidecar.AssociatedBase(videoBase, base) || sidecar.IsPartBase(base, videoBase) {
 					associated = true
 					break
 				}

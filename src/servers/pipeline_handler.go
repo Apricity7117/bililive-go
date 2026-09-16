@@ -14,6 +14,7 @@ import (
 
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/pipeline"
+	"github.com/bililive-go/bililive-go/src/pkg/sidecar"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -279,10 +280,10 @@ func makeBatchBurnHandler(pm *pipeline.Manager) http.HandlerFunc {
 				{
 					Name: pipeline.StageNameBurnSubtitles,
 					Options: map[string]any{
-						pipeline.OptionCodec:           codec,
-						pipeline.OptionCrf:             crf,
-						pipeline.OptionPreset:          preset,
-						pipeline.OptionBurnDeleteAss:   legacy.BurnDeleteAss,
+						pipeline.OptionCodec:            codec,
+						pipeline.OptionCrf:              crf,
+						pipeline.OptionPreset:           preset,
+						pipeline.OptionBurnDeleteAss:    legacy.BurnDeleteAss,
 						pipeline.OptionBurnDeleteSource: legacy.BurnDeleteSource,
 					},
 				},
@@ -320,10 +321,9 @@ func makeBatchBurnHandler(pm *pipeline.Manager) http.HandlerFunc {
 				continue
 			}
 
-			// 检查同名 ASS 文件是否存在
-			baseName := absPath[:len(absPath)-len(filepath.Ext(absPath))]
-			assPath := baseName + ".ass"
-			if _, err := os.Stat(assPath); os.IsNotExist(err) {
+			// 检查 danmaku/ 中精确同基名的 ASS 文件是否存在
+			// （与 BurnSubtitlesStage 共用 sidecar.FindAssFile 规则）
+			if sidecar.FindAssFile(absPath) == "" {
 				result.Skipped = append(result.Skipped, filepath.Base(p)+" - 无 ASS 字幕文件")
 				continue
 			}

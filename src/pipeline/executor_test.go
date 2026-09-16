@@ -273,9 +273,14 @@ func TestDeleteMarkedFiles_FileNotExist(t *testing.T) {
 }
 
 func TestCleanupOrphanedAssFiles_RemovesRootSidecarAfterPartVideoDeleted(t *testing.T) {
+	// 新布局：视频在 videos/，弹幕在 danmaku/。
 	tmpDir := t.TempDir()
-	partVideo := createTempFile(t, tmpDir, "record_PART000.flv")
-	rootXML := createTempFile(t, tmpDir, "record.xml")
+	videosDir := filepath.Join(tmpDir, "videos")
+	danmakuDir := filepath.Join(tmpDir, "danmaku")
+	require.NoError(t, os.MkdirAll(videosDir, 0755))
+	require.NoError(t, os.MkdirAll(danmakuDir, 0755))
+	partVideo := createTempFile(t, videosDir, "record_PART000.flv")
+	rootXML := createTempFile(t, danmakuDir, "record.xml")
 
 	// 模拟 deleteMarkedFiles 已经删除 PART 视频，但 Pipeline 仍保留其根侧车。
 	require.NoError(t, os.Remove(partVideo))
@@ -287,6 +292,33 @@ func TestCleanupOrphanedAssFiles_RemovesRootSidecarAfterPartVideoDeleted(t *test
 
 	assert.NoFileExists(t, rootXML, "PART 视频删除后不应保留根 XML 侧车")
 	assert.Empty(t, kept, "孤立根侧车不应继续出现在 Pipeline 输出")
+}
+
+func TestCleanupOrphanedAssFiles_DoesNotTouchOldLayoutOrUnrelated(t *testing.T) {
+	// 旧同目录布局文件不应被新布局清理触碰；非本任务基名的弹幕也不应删除。
+	tmpDir := t.TempDir()
+	videosDir := filepath.Join(tmpDir, "videos")
+	danmakuDir := filepath.Join(tmpDir, "danmaku")
+	require.NoError(t, os.MkdirAll(videosDir, 0755))
+	require.NoError(t, os.MkdirAll(danmakuDir, 0755))
+
+	oldLayoutVideo := createTempFile(t, tmpDir, "legacy.flv")
+	oldLayoutAss := createTempFile(t, tmpDir, "legacy.ass")
+	partVideo := createTempFile(t, videosDir, "record_PART000.flv")
+	unrelatedAss := createTempFile(t, danmakuDir, "other.ass")
+	// 与本任务视频匹配但磁盘已无视频的根侧车（应删除）
+	require.NoError(t, os.Remove(partVideo))
+	rootAss := createTempFile(t, danmakuDir, "record.ass")
+
+	executor := NewExecutor(logrus.StandardLogger())
+	executor.cleanupOrphanedAssFiles(
+		[]FileInfo{{Path: partVideo, Type: FileTypeVideo}},
+		[]FileInfo{{Path: oldLayoutVideo, Type: FileTypeVideo}},
+	)
+
+	assert.FileExists(t, oldLayoutAss, "旧同目录布局弹幕不应被删除")
+	assert.FileExists(t, unrelatedAss, "非本任务基名的弹幕不应被删除")
+	assert.NoFileExists(t, rootAss, "本任务根侧车在视频删除后应清理")
 }
 
 // TestExecute_UploadCancelledDuringUpload_FilePreserved

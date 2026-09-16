@@ -616,6 +616,16 @@ const FileList: React.FC = () => {
     };
 
     /**
+     * 构造弹幕文件（ASS/XML）的访问 URL。
+     * API 返回的 subtitle_file / danmaku_files 是相对 OutPutPath 的完整路径
+     * （如 `平台/主播/danmaku/record.ass`），直接拼接 /files/ 即可，
+     * 不得再与视频所在目录二次拼接。
+     */
+    const danmakuFileUrl = (subtitleFile: string): string => {
+        return `files/${encodePath(subtitleFile)}`;
+    };
+
+    /**
      * 对路径进行双重 URL 编码，专门用于 HashRouter 导航。
      * 因为 HashRouter 会将路径中的第一个 # 视为路由分隔符，
      * 双重编码可以将 # 转义为 %2523，避免冲突。
@@ -643,9 +653,8 @@ const FileList: React.FC = () => {
         const playing = currentPlayingRef.current;
         if (!playing || !playing.record.subtitle_file || !artRef.current) return;
 
-        const { record, fullPath } = playing;
-        const dirPath = fullPath.includes('/') ? fullPath.substring(0, fullPath.lastIndexOf('/') + 1) : '';
-        const assUrl = `files/${encodePath(dirPath + record.subtitle_file)}`;
+        const subtitleFile = playing.record.subtitle_file;
+        const assUrl = danmakuFileUrl(subtitleFile);
 
         fetch(assUrl)
             .then(r => r.ok ? r.text() : Promise.reject())
@@ -1093,9 +1102,8 @@ const FileList: React.FC = () => {
 
                 // 弹幕渲染集成（仅在 loadDanmaku 为 true 时加载）
                 if (loadDanmaku && record.subtitle_file) {
-                    // 使用 API 返回的 subtitle_file 字段构造 URL，而非推导
-                    const dirPath = fullPath.includes('/') ? fullPath.substring(0, fullPath.lastIndexOf('/') + 1) : '';
-                    const assUrl = `files/${encodePath(dirPath + record.subtitle_file)}`;
+                    // subtitle_file 已是相对 OutPutPath 的完整路径，直接构造 /files/ URL
+                    const assUrl = danmakuFileUrl(record.subtitle_file);
                     art.on('ready', () => {
                         fetch(assUrl)
                             .then(r => r.ok ? r.text() : Promise.reject())

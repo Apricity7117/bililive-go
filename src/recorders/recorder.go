@@ -96,9 +96,15 @@ func cleanupOrphanedDanmakuFiles(paths ...string) {
 	if len(baseNames) == 0 {
 		return
 	}
-	dir := filepath.Dir(paths[0])
+	// 弹幕位于 danmaku/ 目录，通过它定位兄弟 videos/ 目录检查视频是否存在。
+	// 只清理传入路径对应的基名，不扫描 layout root 或其他目录。
+	danmakuDir := filepath.Dir(paths[0])
+	videoDir := sidecar.VideoDir(paths[0])
+	if videoDir == "" {
+		return
+	}
 
-	entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(danmakuDir)
 	if err != nil {
 		return
 	}
@@ -120,10 +126,10 @@ func cleanupOrphanedDanmakuFiles(paths ...string) {
 			if !matched {
 				continue
 			}
-			// 检查是否有同名视频或录播姬分段视频。
-			hasVideo := sidecar.HasVideoForBase(dir, assBase)
+			// 检查 videos/ 中是否有同名视频或录播姬分段视频。
+			hasVideo := sidecar.HasVideoForBase(videoDir, assBase)
 			if !hasVideo {
-				_ = os.Remove(filepath.Join(dir, name))
+				_ = os.Remove(filepath.Join(danmakuDir, name))
 			}
 		}
 	}
@@ -451,8 +457,8 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		r.getLogger().WithError(err).Error("failed to render filename, recording aborted")
 		return
 	}
-	// 使用层级配置的 OutPutPath
-	fileName := filepath.Join(resolvedConfig.OutPutPath, buf.String())
+	// 使用层级配置的 OutPutPath；最终媒体文件放入 OutputTmpl 渲染结果去掉最终文件名后的原录播目录的 videos/ 子目录。
+	fileName := sidecar.VideoPath(filepath.Join(resolvedConfig.OutPutPath, buf.String()))
 	outputPath, _ := filepath.Split(fileName)
 
 	// TODO 根据配置选择最佳流
@@ -879,7 +885,20 @@ type danmakuRecorderFactory func(roomID, cookies, outputFile string, cfg configs
 
 // startDanmakuRecorder 弹幕录制通用启动流程：解析房间ID、创建录制器、启动、替换旧录制器。
 func (r *recorder) startDanmakuRecorder(ctx context.Context, fileName, platform string, resolvedConfig configs.ResolvedConfig, factory danmakuRecorderFactory) {
-	assFile := fileName[:strings.LastIndex(fileName, ".")] + ".ass"
+	// 弹幕文件与视频分离存储：位于视频所在 videos/ 目录的兄弟 danmaku/ 目录。
+	assFile := sidecar.DanmakuPath(fileName, ".ass")
+	if dmDir := sidecar.DanmakuDir(fileName); dmDir != "" {
+		// ASS/XML writer 不负责创建父目录，必须在启动 writer 前显式创建。
+		// 目录创建失败时仅跳过本次弹幕录制并记录错误，视频录制继续。
+		if err := mkdir(dmDir); err != nil {
+			r.getLogger().WithError(err).Errorf("failed to create danmaku directory[%s], danmaku recording skipped", dmDir)
+			return
+		}
+	}
+	if assFile == "" {
+		r.getLogger().Warnf("无法生成弹幕输出路径: %s", fileName)
+		return
+	}
 	cookies := extractCookiesString(r.Live)
 
 	var roomID string

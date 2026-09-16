@@ -3,6 +3,8 @@ package recorders
 import (
 	"context"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,6 +22,69 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/types"
 )
+
+func TestCleanupOrphanedDanmakuFiles_CrossDirectory(t *testing.T) {
+	root := t.TempDir()
+	videosDir := filepath.Join(root, "platform", "host", "videos")
+	danmakuDir := filepath.Join(root, "platform", "host", "danmaku")
+	if err := os.MkdirAll(videosDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(danmakuDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// danmaku/ 下的孤立弹幕（视频快速失败未生成）
+	orphanAss := filepath.Join(danmakuDir, "record.ass")
+	orphanXml := filepath.Join(danmakuDir, "record.xml")
+	if err := os.WriteFile(orphanAss, []byte("ass"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphanXml, []byte("xml"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// videos/ 下已有实际视频的弹幕不应被清理
+	keepAss := filepath.Join(danmakuDir, "live.ass")
+	if err := os.WriteFile(keepAss, []byte("ass"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(videosDir, "live.flv"), []byte("video"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// 旧同目录布局文件不应被触碰
+	legacyAss := filepath.Join(root, "platform", "host", "legacy.ass")
+	if err := os.WriteFile(legacyAss, []byte("ass"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cleanupOrphanedDanmakuFiles(orphanAss, orphanXml)
+
+	if _, err := os.Stat(orphanAss); !os.IsNotExist(err) {
+		t.Fatal("孤立 ASS 应被清理")
+	}
+	if _, err := os.Stat(orphanXml); !os.IsNotExist(err) {
+		t.Fatal("孤立 XML 应被清理")
+	}
+	if _, err := os.Stat(keepAss); err != nil {
+		t.Fatal("有对应视频的弹幕不应被清理")
+	}
+	if _, err := os.Stat(legacyAss); err != nil {
+		t.Fatal("旧布局弹幕不应被触碰")
+	}
+}
+
+func TestCleanupOrphanedDanmakuFiles_NonLayoutPathsIgnored(t *testing.T) {
+	// 快速失败清理收到非新布局弹幕路径时，不应越过 videos/ 边界误删同目录文件。
+	dir := t.TempDir()
+	assFile := filepath.Join(dir, "record.ass")
+	if err := os.WriteFile(assFile, []byte("ass"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cleanupOrphanedDanmakuFiles(assFile)
+	if _, err := os.Stat(assFile); err != nil {
+		t.Fatal("非新布局弹幕路径不应触发清理")
+	}
+}
 
 func TestTryRecordStopsWithoutPanicWhenFilenameRenderFails(t *testing.T) {
 	previousConfig := configs.GetCurrentConfig()
@@ -81,7 +146,7 @@ func newTestRecorder(t *testing.T, liveId types.LiveID) *recorder {
 
 func TestResolveState_NoRedirect(t *testing.T) {
 	state := &pipelineSharedState{
-		sourceNames: make(map[string]bool),
+		sourceNames:  make(map[string]bool),
 		pendingCount: 5,
 	}
 

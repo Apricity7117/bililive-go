@@ -2508,61 +2508,51 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		Uploaded     bool     `json:"uploaded,omitempty"`
 	}
 
-	// First pass: separate ASS/XML files and build base-name -> sidecars map.
-	danmakuFiles := make(map[string][]string)
-	type fileEntry struct {
-		dir  os.DirEntry
-		info os.FileInfo
-	}
-	var validFiles []fileEntry
+	// 浏览 videos/ 目录时，为每个视频条目附加兄弟 danmaku/ 中实际存在的
+	// ASS/XML 侧车；PART 根基名由统一 SidecarPaths 规则处理。
+	// 返回的 subtitle_file / danmaku_files 是相对 OutPutPath 的完整正斜杠路径。
+	absBase, _ := filepath.Abs(cfg.OutPutPath)
+	isVideoLayoutDir := filepath.Base(absPath) == sidecar.VideoDirName
+
+	// Second pass: build response, attaching subtitle info to video files
+	jsonFiles := make([]jsonFile, 0, len(files))
 	for _, file := range files {
 		info, err := file.Info()
 		if err != nil {
 			continue
 		}
-		name := file.Name()
-		if !file.IsDir() && (strings.HasSuffix(strings.ToLower(name), ".ass") || strings.HasSuffix(strings.ToLower(name), ".xml")) {
-			baseName := strings.TrimSuffix(name, filepath.Ext(name))
-			danmakuFiles[baseName] = append(danmakuFiles[baseName], name)
-		} else {
-			validFiles = append(validFiles, fileEntry{dir: file, info: info})
-		}
-	}
-
-	// Second pass: build response, attaching subtitle info to video files
-	jsonFiles := make([]jsonFile, 0, len(validFiles))
-	for _, fe := range validFiles {
 		jf := jsonFile{
-			IsFolder:     fe.dir.IsDir(),
-			Name:         fe.dir.Name(),
-			LastModified: fe.info.ModTime().Unix(),
+			IsFolder:     file.IsDir(),
+			Name:         file.Name(),
+			LastModified: info.ModTime().Unix(),
 		}
-		if !fe.dir.IsDir() {
-			jf.Size = fe.info.Size()
-			// 关联弹幕文件：ASS 继续填充旧字段，ASS/XML 全量填充新数组。
-			baseName := fe.dir.Name()
-			if idx := strings.LastIndex(baseName, "."); idx > 0 {
-				baseName = baseName[:idx]
-			}
-			associatedBases := []string{baseName}
-			if idx := strings.LastIndex(baseName, "_PART"); idx > 0 {
-				rootBase := baseName[:idx]
-				if sidecar.IsPartBase(baseName, rootBase) {
-					associatedBases = append(associatedBases, rootBase)
+		if !file.IsDir() {
+			jf.Size = info.Size()
+		}
+		// 仅对 videos/ 目录内的视频建立侧车关联。
+		if isVideoLayoutDir && !file.IsDir() {
+			videoAbsPath := filepath.Join(absPath, file.Name())
+			for _, candidate := range sidecar.SidecarPaths(videoAbsPath) {
+				if _, err := os.Stat(candidate); err != nil {
+					continue
+				}
+				rel, relErr := filepath.Rel(absBase, candidate)
+				if relErr != nil {
+					continue
+				}
+				relSlash := filepath.ToSlash(rel)
+				jf.DanmakuFiles = append(jf.DanmakuFiles, relSlash)
+				// subtitle_file 指向顺序中第一个 ASS（PART 自身基名优先于根基名）。
+				if strings.EqualFold(filepath.Ext(candidate), ".ass") && jf.SubtitleFile == "" {
+					jf.SubtitleFile = relSlash
 				}
 			}
-			for _, associatedBase := range associatedBases {
-				for _, danmakuFile := range danmakuFiles[associatedBase] {
-					jf.DanmakuFiles = append(jf.DanmakuFiles, danmakuFile)
-					if strings.EqualFold(filepath.Ext(danmakuFile), ".ass") {
-						jf.SubtitleFile = danmakuFile
-					}
-				}
-			}
+		}
+		if !file.IsDir() {
 			// Check if this file has been uploaded to cloud
-			relPath := fe.dir.Name()
+			relPath := file.Name()
 			if path != "" {
-				relPath = path + "/" + fe.dir.Name() // key 统一用正斜杠
+				relPath = path + "/" + file.Name() // key 统一用正斜杠
 			}
 			if val, err := metadata.GetStore().Get(r.Context(), metadata.NamespaceUploaded, relPath); err == nil && val != "" {
 				jf.Uploaded = true
@@ -2582,12 +2572,18 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 	writeJSON(writer, json)
 }
 
-// syncDanmakuSidecars 同步重命名视频关联的 ASS/XML 弹幕文件。
-func syncDanmakuSidecars(oldBase, newBase string) {
-	for _, ext := range []string{".ass", ".xml"} {
-		oldPath := oldBase + ext
+// syncDanmakuSidecars 同步重命名视频的精确同基名 ASS/XML 弹幕文件。
+// 视频必须位于新布局 videos/ 目录，仅重命名精确同基名侧车；
+// 单个 PART 视频重命名不触碰被其他分段共享的根基名弹幕。
+func syncDanmakuSidecars(oldVideoPath, newVideoPath string) {
+	oldPaths := sidecar.ExactSidecarPaths(oldVideoPath)
+	newPaths := sidecar.ExactSidecarPaths(newVideoPath)
+	for i, oldPath := range oldPaths {
+		if i >= len(newPaths) {
+			break
+		}
 		if _, err := os.Stat(oldPath); err == nil {
-			_ = os.Rename(oldPath, newBase+ext)
+			_ = os.Rename(oldPath, newPaths[i])
 		}
 	}
 }
@@ -2597,6 +2593,7 @@ func isVideoFilePath(filePath string) bool {
 }
 
 // removeDanmakuSidecars 删除视频关联的 ASS/XML 弹幕文件，PART 视频同时处理根侧车。
+// 视频不在新布局中时不做任何操作，避免触碰旧同目录布局文件。
 func removeDanmakuSidecars(videoPath string) {
 	for _, path := range sidecar.SidecarPaths(videoPath) {
 		_ = os.Remove(path)
@@ -2696,11 +2693,9 @@ func renameFile(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 同步重命名关联的 ASS/XML 弹幕文件
+	// 同步重命名关联的 ASS/XML 弹幕文件（仅精确同基名，跨 videos/ 与 danmaku/ 兄弟目录）
 	if !info.IsDir() && isVideoFilePath(oldAbsPath) {
-		oldBase := strings.TrimSuffix(oldAbsPath, filepath.Ext(oldAbsPath))
-		newBase := strings.TrimSuffix(newAbsPath, filepath.Ext(newAbsPath))
-		syncDanmakuSidecars(oldBase, newBase)
+		syncDanmakuSidecars(oldAbsPath, newAbsPath)
 	}
 
 	// 迁移上传标记（key 统一用正斜杠）
@@ -2852,11 +2847,9 @@ func batchRenameFiles(writer http.ResponseWriter, r *http.Request) {
 			results = append(results, Result{Path: path, Success: false, Message: translateOSError(err)})
 		} else {
 			results = append(results, Result{Path: path, Success: true, Message: "成功"})
-			// 同步重命名关联的 ASS/XML 弹幕文件
+			// 同步重命名关联的 ASS/XML 弹幕文件（仅精确同基名，跨兄弟目录）
 			if !info.IsDir() && isVideoFilePath(oldAbsPath) {
-				oldBase := strings.TrimSuffix(oldAbsPath, filepath.Ext(oldAbsPath))
-				newBase := strings.TrimSuffix(newAbsPath, filepath.Ext(newAbsPath))
-				syncDanmakuSidecars(oldBase, newBase)
+				syncDanmakuSidecars(oldAbsPath, newAbsPath)
 			}
 
 			// 迁移上传标记（key 统一用正斜杠）
