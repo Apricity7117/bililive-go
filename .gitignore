@@ -205,3 +205,4 @@ docker-context/tools/*
 .trellis
 .vscode
 .gemini
+AGENTS.md
