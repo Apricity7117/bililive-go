@@ -1,8 +1,10 @@
 package configs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -487,6 +489,190 @@ func TestBackfillLiveRoomNickName(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, "清空后新名", room.NickName)
 	})
+}
+
+// TestLiveRoomLookupSemantics 覆盖索引命中、索引缺失/失效、房间不存在与重复 URL 的查找语义。
+func TestLiveRoomLookupSemantics(t *testing.T) {
+	const (
+		roomA = "https://live.bilibili.com/1"
+		roomB = "https://live.bilibili.com/2"
+	)
+
+	t.Run("索引命中走快速路径", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{{Url: roomA}, {Url: roomB}}}
+		cfg.RefreshLiveRoomIndexCache()
+
+		room, err := cfg.GetLiveRoomByUrl(roomB)
+		assert.NoError(t, err)
+		assert.Equal(t, roomB, room.Url)
+	})
+
+	t.Run("索引缺失时仍能按列表找到房间", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{{Url: roomA}, {Url: roomB}}}
+		cfg.liveRoomIndexCache = map[string]int{} // 索引缺失
+
+		room, err := cfg.GetLiveRoomByUrl(roomA)
+		assert.NoError(t, err)
+		assert.Equal(t, roomA, room.Url)
+	})
+
+	t.Run("索引失效时仍能按列表找到房间", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{{Url: roomA}, {Url: roomB}}}
+		cfg.RefreshLiveRoomIndexCache()
+		// 房间被移到别的下标，但索引仍指向旧位置，制造失效条目。
+		cfg.LiveRooms = []LiveRoom{{Url: roomB, NickName: "先出现的"}, {Url: roomA, NickName: "后出现的"}}
+		cfg.liveRoomIndexCache[roomA] = 99
+
+		room, err := cfg.GetLiveRoomByUrl(roomA)
+		assert.NoError(t, err)
+		assert.Equal(t, "后出现的", room.NickName)
+	})
+
+	t.Run("房间不存在仍返回错误", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{{Url: roomA}}}
+		cfg.RefreshLiveRoomIndexCache()
+
+		_, err := cfg.GetLiveRoomByUrl("https://live.bilibili.com/404")
+		assert.Error(t, err)
+		_, err = cfg.PeekLiveRoomByUrl("https://live.bilibili.com/404")
+		assert.Error(t, err)
+	})
+
+	t.Run("查找不写共享索引", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{{Url: roomA}}}
+		cfg.liveRoomIndexCache = map[string]int{}
+
+		_, err := cfg.GetLiveRoomByUrl(roomA)
+		assert.NoError(t, err)
+		assert.Empty(t, cfg.liveRoomIndexCache, "查找不得向共享索引写入")
+	})
+
+	// 重复 URL 时索引为「后者覆盖前者」，只读回退必须保持一致。
+	t.Run("重复URL时索引与扫描取同一房间", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{
+			{Url: roomA, NickName: "先出现的"},
+			{Url: roomA, NickName: "后出现的"},
+		}}
+		cfg.RefreshLiveRoomIndexCache()
+
+		indexed, err := cfg.GetLiveRoomByUrl(roomA)
+		assert.NoError(t, err)
+		assert.Equal(t, "后出现的", indexed.NickName)
+
+		peeked, err := cfg.PeekLiveRoomByUrl(roomA)
+		assert.NoError(t, err)
+		assert.Equal(t, indexed.NickName, peeked.NickName, "只读扫描与索引命中必须取同一房间")
+	})
+
+	t.Run("索引缺失时重复URL仍取末个", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{
+			{Url: roomA, NickName: "先出现的"},
+			{Url: roomA, NickName: "后出现的"},
+		}}
+		cfg.liveRoomIndexCache = map[string]int{}
+
+		room, err := cfg.GetLiveRoomByUrl(roomA)
+		assert.NoError(t, err)
+		assert.Equal(t, "后出现的", room.NickName)
+	})
+
+	t.Run("刷新索引弃用被删房间的陈旧条目", func(t *testing.T) {
+		cfg := &Config{LiveRooms: []LiveRoom{{Url: roomA}, {Url: roomB}}}
+		cfg.RefreshLiveRoomIndexCache()
+		cfg.LiveRooms = []LiveRoom{{Url: roomB}}
+		cfg.RefreshLiveRoomIndexCache()
+
+		assert.NotContains(t, cfg.liveRoomIndexCache, roomA)
+		assert.NotContains(t, cfg.liveRoomIndexCache, "")
+		_, err := cfg.GetLiveRoomByUrl(roomA)
+		assert.Error(t, err)
+	})
+}
+
+// TestConcurrentLiveRoomLookup 覆盖并发命中、索引缺失/失效与配置替换下的查找路径。
+// 必须在 -race 下运行：修复前 miss fallback 会重建共享索引，触发并发 map 读写。
+func TestConcurrentLiveRoomLookup(t *testing.T) {
+	const roomCount = 8
+
+	buildCfg := func(mode int) *Config {
+		rooms := make([]LiveRoom, 0, roomCount)
+		for i := range roomCount {
+			rooms = append(rooms, LiveRoom{Url: fmt.Sprintf("https://live.bilibili.com/%d", i)})
+		}
+		cfg := &Config{LiveRooms: rooms}
+		switch mode {
+		case 0:
+			cfg.RefreshLiveRoomIndexCache()
+		case 1:
+			cfg.liveRoomIndexCache = map[string]int{} // 全量缺失
+		case 2: // 部分失效：指向不存在的下标
+			cfg.RefreshLiveRoomIndexCache()
+			cfg.liveRoomIndexCache[rooms[3].Url] = 999
+		}
+		return cfg
+	}
+
+	SetCurrentConfig(buildCfg(0))
+	t.Cleanup(func() { SetCurrentConfig(NewConfig()) })
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// 并发读：命中、索引缺失、索引失效、房间不存在，并经由发布配置读取。
+	for g := range 8 {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			mode := g % 4
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				cfg := buildCfg(mode)
+				for i := range roomCount {
+					url := fmt.Sprintf("https://live.bilibili.com/%d", i)
+					if _, err := cfg.GetLiveRoomByUrl(url); err != nil {
+						t.Errorf("查找已存在的房间失败: %v", err)
+						return
+					}
+				}
+				if _, err := cfg.GetLiveRoomByUrl("https://live.bilibili.com/404"); err == nil {
+					t.Error("查找不存在的房间应返回错误")
+					return
+				}
+				if cfg := GetCurrentConfig(); cfg != nil {
+					_, _ = cfg.GetLiveRoomByUrl("https://live.bilibili.com/404")
+				}
+			}
+		}(g)
+	}
+
+	// 并发更新：每次复制-修改-发布，旧配置在此期间仍被上面的读协程访问。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := UpdateTransient(func(c *Config) error {
+				// 故意留下失效索引：只允许发布前刷新来修正。
+				c.liveRoomIndexCache[fmt.Sprintf("https://live.bilibili.com/%d", roomCount-1)] = 999
+				return nil
+			}); err != nil {
+				t.Errorf("配置更新失败: %v", err)
+				return
+			}
+		}
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	wg.Wait()
 }
 
 // Helper functions for pointer conversion

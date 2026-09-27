@@ -1294,41 +1294,45 @@ func (c *Config) Verify() error {
 	return nil
 }
 
-// todo remove this function
-func (c *Config) RefreshLiveRoomIndexCache() {
-	for index, room := range c.LiveRooms {
-		c.liveRoomIndexCache[room.Url] = index
-	}
-}
-
-func (c *Config) RemoveLiveRoomByUrl(url string) error {
-	c.RefreshLiveRoomIndexCache()
-	if index, ok := c.liveRoomIndexCache[url]; ok {
-		if index >= 0 && index < len(c.LiveRooms) && c.LiveRooms[index].Url == url {
-			c.LiveRooms = append(c.LiveRooms[:index], c.LiveRooms[index+1:]...)
-			delete(c.liveRoomIndexCache, url)
-			return nil
-		}
-	}
-	return errors.New("failed removing room: " + url)
-}
-
-func (c *Config) GetLiveRoomByUrl(url string) (*LiveRoom, error) {
-	room, err := c.getLiveRoomByUrlImpl(url)
-	if err != nil {
-		c.RefreshLiveRoomIndexCache()
-		if room, err = c.getLiveRoomByUrlImpl(url); err != nil {
-			return nil, err
-		}
-	}
-	return room, nil
-}
-
-// PeekLiveRoomByUrl 按 URL 只读查找直播间，不会触碰内部索引缓存。
+// RefreshLiveRoomIndexCache 重建 URL -> LiveRooms 下标的派生索引。
 //
-// GetLiveRoomByUrl 未命中时会调用 RefreshLiveRoomIndexCache 写 liveRoomIndexCache，
-// 在 GetInfo / MarshalJSON 这类高频且并发的读路径上会造成并发 map 读写。
-// 本函数改为线性扫描 LiveRooms（房间数量为几十级，开销可忽略），完全不读写该 map。
+// 只允许在配置副本上、发布（SetCurrentConfig）之前调用：已发布的配置可被并发读取，
+// 对其写入 liveRoomIndexCache 会触发并发 map 读写崩溃。重复 URL 时后出现的房间覆盖先出现的房间。
+//
+// 每次都整体替换为新 map，而不是就地累加：既丢弃已删除房间的陈旧条目，
+// 也避免多个 Config 共享同一个 map（NewConfigWithBytes 基于 defaultConfig 模板构建，
+// 其 liveRoomIndexCache 字段会指向包级共享 map）。
+func (c *Config) RefreshLiveRoomIndexCache() {
+	index := make(map[string]int, len(c.LiveRooms))
+	for i := range c.LiveRooms {
+		index[c.LiveRooms[i].Url] = i
+	}
+	c.liveRoomIndexCache = index
+}
+
+// GetLiveRoomByUrl 按 URL 查找直播间配置，索引命中时走 O(1) 快速路径。
+//
+// 索引缺失或失效（房间刚被增删）时退化为只读扫描 LiveRooms，不重建共享索引，
+// 因此可在 GetInfo / MarshalJSON 等高频并发读路径上安全调用。
+//
+// Args:
+//
+//	url: 直播间原始 URL。
+//
+// Returns:
+//
+//	命中的房间指针（重复 URL 时取最后一个匹配项，与索引语义一致）；未找到时返回错误。
+func (c *Config) GetLiveRoomByUrl(url string) (*LiveRoom, error) {
+	if room, err := c.getLiveRoomByUrlImpl(url); err == nil {
+		return room, nil
+	}
+	return c.PeekLiveRoomByUrl(url)
+}
+
+// PeekLiveRoomByUrl 按 URL 只读查找直播间，不会读写内部索引缓存。
+//
+// 用于 GetInfo / MarshalJSON 这类高频且并发的读路径；房间数量为几十级，线性扫描开销可忽略。
+// 重复 URL 时返回最后一个匹配项，与索引刷新（后者覆盖前者）及 GetLiveRoomByUrl 语义一致。
 //
 // Args:
 //
@@ -1338,7 +1342,8 @@ func (c *Config) GetLiveRoomByUrl(url string) (*LiveRoom, error) {
 //
 //	命中的房间指针；未找到时返回错误。
 func (c *Config) PeekLiveRoomByUrl(url string) (*LiveRoom, error) {
-	for i := range c.LiveRooms {
+	// 反向扫描：重复 URL 时与 RefreshLiveRoomIndexCache 的「后者覆盖前者」保持一致。
+	for i := len(c.LiveRooms) - 1; i >= 0; i-- {
 		if c.LiveRooms[i].Url == url {
 			return &c.LiveRooms[i], nil
 		}

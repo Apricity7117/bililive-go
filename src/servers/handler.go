@@ -973,7 +973,6 @@ func getConfig(writer http.ResponseWriter, r *http.Request) {
 
 func putConfig(writer http.ResponseWriter, r *http.Request) {
 	config := configs.GetCurrentConfig()
-	config.RefreshLiveRoomIndexCache()
 	if config.File == "" {
 		writeJsonWithStatusCode(writer, http.StatusOK, commonResp{
 			ErrMsg: "当前运行未关联配置文件，设置仅在内存中生效，重启后将丢失；请使用 -c 指定配置文件",
@@ -1030,7 +1029,6 @@ func putRawConfig(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oldConfig := configs.GetCurrentConfig()
-	oldConfig.RefreshLiveRoomIndexCache()
 	// 继承原配置的文件路径
 	newConfig.File = oldConfig.File
 	// 预先将旧配置中的 LiveId 迁移到新配置（相同 URL）

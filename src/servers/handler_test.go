@@ -5,7 +5,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
@@ -66,6 +68,65 @@ func TestPutConfigWithoutFileReturnsWarning(t *testing.T) {
 	assert.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
 	assert.Zero(t, resp.ErrNo)
 	assert.Contains(t, resp.ErrMsg, "设置仅在内存中生效")
+}
+
+// TestPutConfigDoesNotWritePublishedIndexUnderRace 守护配置保存路径的并发约束：
+// putConfig 只负责落盘，不得在可能被并发读取的已发布配置上重建索引
+// （重建会对共享 liveRoomIndexCache 写入，触发并发 map 读写崩溃）。
+// 本用例须在 -race 下运行。
+func TestPutConfigDoesNotWritePublishedIndexUnderRace(t *testing.T) {
+	const roomURL = "https://live.bilibili.com/123"
+
+	previous := configs.GetCurrentConfig()
+	t.Cleanup(func() {
+		configs.SetCurrentConfig(previous)
+	})
+
+	cfg := configs.NewConfig()
+	cfg.File = filepath.Join(t.TempDir(), "config.yml")
+	// 故意不刷新索引：并发查找会一直走 miss 回退路径。
+	cfg.LiveRooms = []configs.LiveRoom{{Url: roomURL, IsListening: true}}
+	configs.SetCurrentConfig(cfg)
+	published := configs.GetCurrentConfig()
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := published.GetLiveRoomByUrl(roomURL); err != nil {
+					t.Errorf("查找已发布配置中的房间失败: %v", err)
+					return
+				}
+				_, _ = published.GetLiveRoomByUrl("https://live.bilibili.com/404")
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			putConfig(httptest.NewRecorder(), nil)
+		}
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	wg.Wait()
 }
 
 func TestGetFileInfoAssociatesRootSidecarsWithPartVideo(t *testing.T) {
