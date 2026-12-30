@@ -131,3 +131,27 @@ func TestFindAssFile(t *testing.T) {
 		t.Fatal("PART 视频不应匹配根基名 ASS")
 	}
 }
+
+func TestSidecarPartCaseAndVideoDirCaseInsensitive(t *testing.T) {
+	// 小写 _part000 与 IsPartBase 语义一致
+	lowerPart := filepath.Join("/out", "room", VideoDirName, "rec_part000.flv")
+	paths := SidecarPaths(lowerPart)
+	if len(paths) != 4 || paths[2] != filepath.Join("/out", "room", DanmakuDirName, "rec.ass") {
+		t.Fatalf("SidecarPaths(%q) = %#v", lowerPart, paths)
+	}
+
+	// videos/ 目录中无 .ass 时仍能准确识别文件系统大小写敏感性，避免误判 PART 弹幕孤立
+	videoDir := filepath.Join(t.TempDir(), VideoDirName)
+	if err := os.MkdirAll(videoDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(videoDir, "RECORD_PART000.flv"), []byte("flv"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, lowerErr := os.Stat(filepath.Join(videoDir, "record_part000.flv"))
+	ignoreCase := lowerErr == nil
+	got := HasVideoForBase(videoDir, "record")
+	if got != ignoreCase {
+		t.Fatalf("HasVideoForBase(videoDir, \"record\") = %v, want %v (ignoreCase=%v)", got, ignoreCase, ignoreCase)
+	}
+}

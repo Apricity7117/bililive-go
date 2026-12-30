@@ -10,6 +10,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/pkg/events"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
+	"github.com/bililive-go/bililive-go/src/tools"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -39,6 +40,14 @@ type FileInfo struct {
 	SourcePath string         `json:"source_path,omitempty"` // 来源文件路径（用于追踪转换链）
 	Metadata   map[string]any `json:"metadata,omitempty"`    // 额外元数据
 	Deletable  bool           `json:"deletable,omitempty"`   // 标记此文件在管道全部成功后可删除
+}
+
+// MetadataDeleteAfterUpload 仅在允许清理本次上传的文件时为 true。
+// 与 uploaded 分开保存，避免影响上传摘要或让后续阶段将成品当作中间文件跳过。
+const MetadataDeleteAfterUpload = "delete_after_upload"
+
+func (f FileInfo) shouldDelete() bool {
+	return f.Deletable || f.Metadata[MetadataDeleteAfterUpload] == true
 }
 
 // NewVideoFileInfo 创建视频文件信息，自动记录文件大小
@@ -91,17 +100,15 @@ type PipelineContext struct {
 	WorkDir    string                 // 工作目录
 	TempDir    string                 // 临时文件目录
 
+	// FLVRepairBatch 在修复结果持久化后提交多段输出。
+	FLVRepairBatch *tools.FLVRepairBatch
+
 	// FFmpegPath 是 ffmpeg 可执行文件的路径
 	FFmpegPath string
 
 	// LastStageFiles 最后阶段输出的文件快照（清理前保存）
 	// 用于回调提取上传文件详情，因为 deleteMarkedFiles 会删除文件
 	LastStageFiles []FileInfo
-
-	// UploadedPaths 记录 cloud_upload 阶段成功上传的文件路径
-	// 用于在所有阶段执行完毕后，为被后续阶段替换的文件重新标记 Metadata["uploaded"]
-	// （如 fix_flv 替换 .flv 后，新 FileInfo 丢失上传标记）
-	UploadedPaths map[string]bool
 }
 
 // Stage 管道阶段接口
@@ -261,7 +268,7 @@ type PipelineTask struct {
 	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
 	ErrorMessage   string          `json:"error_message,omitempty"`
 	CanRetry       bool            `json:"can_retry"` // 是否可以重试
-	LastStageFiles []FileInfo      `json:"-"` // 最后阶段输出文件（清理前快照，不持久化）
+	LastStageFiles []FileInfo      `json:"-"`         // 最后阶段输出文件（清理前快照，不持久化）
 }
 
 // NewPipelineTask 创建新的管道任务

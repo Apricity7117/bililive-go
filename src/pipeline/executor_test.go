@@ -480,3 +480,192 @@ func TestExecute_StaleDeletableFromDB_ClearedOnFailure(t *testing.T) {
 	assert.FileExists(t, file1, "数据库残留标记应被清除，文件保留")
 	assert.FileExists(t, file2, "数据库残留标记应被清除，文件保留")
 }
+
+func TestCleanupOrphanedAssFilesNumberedRecording(t *testing.T) {
+	root := t.TempDir()
+	videoDir := filepath.Join(root, "videos")
+	danmakuDir := filepath.Join(root, "danmaku")
+	require.NoError(t, os.MkdirAll(videoDir, 0755))
+	require.NoError(t, os.MkdirAll(danmakuDir, 0755))
+	video := createTempFile(t, videoDir, "clip.01")
+	ass := createTempFile(t, danmakuDir, "clip.01.ass")
+	other := createTempFile(t, danmakuDir, "clip.ass")
+	task := []FileInfo{NewVideoFileInfo(video)}
+	executor := NewExecutor(nil)
+	executor.cleanupOrphanedAssFiles(task, task)
+	require.FileExists(t, ass)
+
+	require.NoError(t, os.Remove(video))
+	replacement := createTempFile(t, videoDir, "clip.01.Mp4")
+	executor.cleanupOrphanedAssFiles(task, nil)
+	require.FileExists(t, ass, "转换后仍有同编号的视频")
+	require.NoError(t, os.Remove(replacement))
+	executor.cleanupOrphanedAssFiles(task, nil)
+	require.NoFileExists(t, ass)
+	require.FileExists(t, other, "不应删除其他录制的字幕")
+}
+
+func TestCleanupOrphanedAssFilesCase(t *testing.T) {
+	root := t.TempDir()
+	videoDir := filepath.Join(root, "videos")
+	danmakuDir := filepath.Join(root, "danmaku")
+	require.NoError(t, os.MkdirAll(videoDir, 0755))
+	require.NoError(t, os.MkdirAll(danmakuDir, 0755))
+	video := createTempFile(t, videoDir, "CLIP.01.flv")
+	ass := createTempFile(t, danmakuDir, "clip.01.Ass")
+	other := createTempFile(t, danmakuDir, "clip.02.ass")
+	// 以测试目录实际的查找结果为准，同一系统可挂载不同类型的卷。
+	_, err := os.Stat(filepath.Join(videoDir, "clip.01.flv"))
+	require.True(t, err == nil || os.IsNotExist(err))
+	ignoreCase := err == nil
+	task := []FileInfo{NewVideoFileInfo(video)}
+	executor := NewExecutor(nil)
+
+	executor.cleanupOrphanedAssFiles(task, task)
+	require.FileExists(t, ass, "视频仍存在或字幕属于其他任务")
+	require.NoError(t, os.Remove(video))
+	executor.cleanupOrphanedAssFiles(task, nil)
+	if ignoreCase {
+		require.NoFileExists(t, ass, "应删除本任务残留的字幕")
+	} else {
+		require.FileExists(t, ass, "小写文件属于其他任务")
+	}
+	require.FileExists(t, other)
+}
+
+func TestCleanupOrphanedAssFilesKeptCase(t *testing.T) {
+	root := t.TempDir()
+	videoDir := filepath.Join(root, "videos")
+	danmakuDir := filepath.Join(root, "danmaku")
+	require.NoError(t, os.MkdirAll(videoDir, 0755))
+	require.NoError(t, os.MkdirAll(danmakuDir, 0755))
+	video := createTempFile(t, videoDir, "CLIP.01.flv")
+	ass := createTempFile(t, danmakuDir, "clip.01.ass")
+	_, err := os.Stat(filepath.Join(videoDir, "clip.01.flv"))
+	require.True(t, err == nil || os.IsNotExist(err))
+	if os.IsNotExist(err) {
+		// 区分大小写时两个录制可并存，本任务也有自己的字幕。
+		createTempFile(t, danmakuDir, "CLIP.01.ass")
+	}
+	task := []FileInfo{NewVideoFileInfo(video), {Path: ass, Type: FileTypeOther}}
+	kept := NewExecutor(nil).cleanupOrphanedAssFiles(task, task)
+	if err == nil {
+		require.Equal(t, task, kept)
+		require.FileExists(t, ass)
+		require.NoError(t, os.Remove(video))
+		require.Empty(t, NewExecutor(nil).cleanupOrphanedAssFiles(task, task[1:]))
+		require.NoFileExists(t, ass)
+	} else {
+		require.Equal(t, task[:1], kept)
+		require.NoFileExists(t, ass)
+		require.FileExists(t, filepath.Join(danmakuDir, "CLIP.01.ass"))
+	}
+}
+
+func TestCleanupOrphanedAssFilesDistinctCase(t *testing.T) {
+	dir := t.TempDir()
+	upper := createTempFile(t, dir, "clip.01.ASS")
+	lower := filepath.Join(dir, "clip.01.ass")
+	if _, err := os.Stat(lower); err == nil {
+		t.Skip("当前目录不允许仅大小写不同的两个字幕共存")
+	}
+	createTempFile(t, dir, "clip.01.ass")
+	task := []FileInfo{NewVideoFileInfo(filepath.Join(dir, "CLIP.01.flv"))}
+	NewExecutor(nil).cleanupOrphanedAssFiles(task, nil)
+	require.FileExists(t, upper)
+	require.FileExists(t, lower)
+}
+
+func TestExecuteUploadStateAcrossReplacements(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("删除开关=%t", remove), func(t *testing.T) {
+			src := createTempFile(t, t.TempDir(), "原片.flv")
+			first := createTempFile(t, t.TempDir(), "原片.flv")
+			last := createTempFile(t, t.TempDir(), "原片.flv")
+			other := createTempFile(t, t.TempDir(), "原片.flv")
+			converted := createTempFile(t, filepath.Dir(last), "原片.mp4")
+			executor := NewExecutor(nil)
+			executor.RegisterStage("replace", func(cfg StageConfig) (Stage, error) {
+				return &mockStage{name: cfg.Name, executeFn: func(_ *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+					from := files[0].Path
+					path := first
+					if from == first {
+						path = last
+						files = append(files, FileInfo{Path: converted, Type: FileTypeVideo, SourcePath: from})
+					}
+					files[0] = FileInfo{Path: path, Type: FileTypeVideo, SourcePath: from}
+					return files, nil
+				}}, nil
+			})
+			cfg := &PipelineConfig{Stages: []StageConfig{{Name: StageNameCloudUpload}, {Name: "replace"}, {Name: "replace"}}}
+			files := []FileInfo{NewVideoFileInfo(src), NewVideoFileInfo(other)}
+			files[0].Metadata = map[string]any{"uploaded": true}
+			if remove {
+				files[0].Metadata[MetadataDeleteAfterUpload] = true
+			}
+			ctx := &PipelineContext{Ctx: t.Context()}
+			results, err := executor.Execute(ctx, cfg, files, 1, nil, func(_ int, res StageResult) {
+				require.Equal(t, true, res.OutputFiles[0].Metadata["uploaded"], "持久化前应已恢复上传状态")
+			})
+			require.NoError(t, err)
+			require.Len(t, ctx.LastStageFiles, 3)
+			require.Equal(t, true, ctx.LastStageFiles[0].Metadata["uploaded"])
+			require.Nil(t, ctx.LastStageFiles[1].Metadata["uploaded"], "其他目录的同名文件")
+			require.Nil(t, ctx.LastStageFiles[2].Metadata["uploaded"], "转码产物")
+			require.FileExists(t, other)
+			require.FileExists(t, converted)
+			if remove {
+				require.NoFileExists(t, last)
+				require.Len(t, results[1].OutputFiles, 2)
+			} else {
+				require.FileExists(t, last)
+				require.Len(t, results[1].OutputFiles, 3)
+			}
+		})
+	}
+}
+
+func TestExecuteUploadFollowedByFailure(t *testing.T) {
+	path := createTempFile(t, t.TempDir(), "成品.mp4")
+	executor := NewExecutor(nil)
+	executor.RegisterStage("fail", func(StageConfig) (Stage, error) {
+		return &mockStage{name: "fail", executeFn: func(_ *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+			require.FileExists(t, files[0].Path)
+			return nil, fmt.Errorf("处理失败")
+		}}, nil
+	})
+	cfg := &PipelineConfig{Stages: []StageConfig{{Name: StageNameCloudUpload}, {Name: "fail"}}}
+	file := NewVideoFileInfo(path)
+	file.Metadata = map[string]any{"uploaded": true, MetadataDeleteAfterUpload: true}
+	_, err := executor.Execute(&PipelineContext{Ctx: t.Context()}, cfg, []FileInfo{file}, 1, nil, nil)
+	require.ErrorContains(t, err, "处理失败")
+	require.FileExists(t, path)
+}
+
+func TestUploadCleanupDoesNotSpreadToOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	video := NewVideoFileInfo(createTempFile(t, dir, "原片.mp4"))
+	video.Metadata = map[string]any{"uploaded": true, MetadataDeleteAfterUpload: true}
+	duplicate := NewVideoFileInfo(createTempFile(t, t.TempDir(), "原片.mp4"))
+	duplicate.SourcePath = video.Path
+	ass := FileInfo{Path: createTempFile(t, dir, "其他.ass"), Type: FileTypeOther, Metadata: map[string]any{"uploaded": true}}
+	intermediate := NewVideoFileInfo(createTempFile(t, dir, "中间文件.flv"))
+	intermediate.Metadata = map[string]any{"uploaded": true}
+	intermediate.Deletable = true
+
+	executor := NewExecutor(nil)
+	executor.RegisterStage("copy", func(StageConfig) (Stage, error) {
+		return &mockStage{name: "copy", executeFn: func(_ *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+			return append(files, duplicate), nil
+		}}, nil
+	})
+	ctx := &PipelineContext{Ctx: t.Context()}
+	results, err := executor.Execute(ctx, &PipelineConfig{Stages: []StageConfig{{Name: "copy"}}}, []FileInfo{video, ass, intermediate}, 0, nil, nil)
+	require.NoError(t, err)
+	require.NoFileExists(t, video.Path)
+	require.NoFileExists(t, intermediate.Path, "其他阶段的显式清理仍生效")
+	require.FileExists(t, duplicate.Path)
+	require.FileExists(t, ass.Path)
+	require.Len(t, results[0].OutputFiles, 2)
+	require.Nil(t, ctx.LastStageFiles[3].Metadata["uploaded"])
+}

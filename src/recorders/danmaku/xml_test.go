@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,4 +156,69 @@ func TestXMLWriterEscapesAndClampsValues(t *testing.T) {
 			t.Fatalf("XML 缺少预期内容 %q:\n%s", expected, got)
 		}
 	}
+}
+
+type blockingCloseWriter struct {
+	format  configs.DanmakuFormat
+	path    string
+	started chan struct{}
+	release chan struct{}
+	closed  bool
+}
+
+func (w *blockingCloseWriter) Format() configs.DanmakuFormat { return w.format }
+func (w *blockingCloseWriter) Path() string                  { return w.path }
+func (w *blockingCloseWriter) WriteEvent(Event) error        { return nil }
+func (w *blockingCloseWriter) Close() error {
+	close(w.started)
+	<-w.release
+	w.closed = true
+	return nil
+}
+
+func TestConcurrentStopWaitsForWritersClosed(t *testing.T) {
+	runCase := func(t *testing.T, stopFn func(), w *blockingCloseWriter) {
+		t.Helper()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stopFn()
+		}()
+		<-w.started
+
+		secondDone := make(chan struct{})
+		go func() {
+			stopFn()
+			close(secondDone)
+		}()
+		select {
+		case <-secondDone:
+			t.Fatal("并发 Stop 不应在 writer 尚未关闭时提前返回")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(w.release)
+		<-secondDone
+		wg.Wait()
+		if !w.closed {
+			t.Fatal("Stop 返回后 writer 必须已关闭")
+		}
+	}
+
+	t.Run("bilibili", func(t *testing.T) {
+		w := &blockingCloseWriter{format: configs.DanmakuFormatXML, path: "b.xml", started: make(chan struct{}), release: make(chan struct{})}
+		rec := &DanmakuRecorder{baseRecorder: baseRecorder{running: true, writers: []eventWriter{w}, stopDone: make(chan struct{})}}
+		runCase(t, rec.Stop, w)
+	})
+	t.Run("douyu", func(t *testing.T) {
+		w := &blockingCloseWriter{format: configs.DanmakuFormatXML, path: "dy.xml", started: make(chan struct{}), release: make(chan struct{})}
+		rec := &DouyuDanmakuRecorder{baseRecorder: baseRecorder{running: true, writers: []eventWriter{w}, stopDone: make(chan struct{})}}
+		runCase(t, rec.Stop, w)
+	})
+	t.Run("douyin", func(t *testing.T) {
+		w := &blockingCloseWriter{format: configs.DanmakuFormatXML, path: "douyin.xml", started: make(chan struct{}), release: make(chan struct{})}
+		rec := &DouyinDanmakuRecorder{baseRecorder: baseRecorder{running: true, writers: []eventWriter{w}, stopDone: make(chan struct{})}}
+		runCase(t, rec.Stop, w)
+	})
 }

@@ -1,17 +1,20 @@
 package pipeline
 
 import (
+	"strings"
+
 	"github.com/bililive-go/bililive-go/src/configs"
+	"github.com/bililive-go/bililive-go/src/pkg/sidecar"
 )
 
 // 内置阶段名称常量
 const (
-	StageNameFixFlv         = "fix_flv"
-	StageNameConvertMp4     = "convert_mp4"
-	StageNameExtractCover   = "extract_cover"
-	StageNameCloudUpload    = "cloud_upload"
-	StageNameCustomCmd      = "custom_command"
-	StageNameBurnSubtitles  = "burn_subtitles"
+	StageNameFixFlv        = "fix_flv"
+	StageNameConvertMp4    = "convert_mp4"
+	StageNameExtractCover  = "extract_cover"
+	StageNameCloudUpload   = "cloud_upload"
+	StageNameCustomCmd     = "custom_command"
+	StageNameBurnSubtitles = "burn_subtitles"
 )
 
 // 阶段选项键常量
@@ -45,6 +48,24 @@ const (
 	// OptionBurnDeleteSource 烧录后是否删除源视频文件
 	OptionBurnDeleteSource = "burn_delete_source"
 )
+
+// IncludesUploadFile 上传与恢复旧任务时共用文件筛选规则。
+// 通常跳过中间产物，但启用字幕上传时仍上传烧录阶段标记为待删除的 ASS/XML 弹幕文件。
+func (sc StageConfig) IncludesUploadFile(file FileInfo) bool {
+	if sc.GetBoolOption(OptionUploadSubtitles, false) && sidecar.IsDanmaku(file.Path) {
+		return true
+	}
+	if file.Deletable {
+		return false
+	}
+	fileTypes := sc.GetStringSliceOption(OptionFileTypes)
+	for _, ft := range fileTypes {
+		if strings.EqualFold(ft, string(file.Type)) {
+			return true
+		}
+	}
+	return len(fileTypes) == 0
+}
 
 // OnRecordFinishedPipeline 扩展版的录制完成后配置
 // 支持新的 Pipeline 配置格式
@@ -81,12 +102,12 @@ func ConvertLegacyConfig(legacy *configs.OnRecordFinished) *PipelineConfig {
 	cloudUploadStage := StageConfig{
 		Name: StageNameCloudUpload,
 		Options: map[string]any{
-			OptionStorage:        legacy.CloudUpload.StorageName,
-			OptionPathTemplate:   legacy.CloudUpload.UploadPathTmpl,
-			OptionDeleteAfter:    legacy.CloudUpload.DeleteAfterUpload,
-			OptionDeleteAllAfter: legacy.CloudUpload.DeleteAllAfterUpload,
-			OptionUploadTiming:   string(legacy.UploadTiming),
-			OptionFileTypes:      []string{string(FileTypeVideo), string(FileTypeCover)},
+			OptionStorage:         legacy.CloudUpload.StorageName,
+			OptionPathTemplate:    legacy.CloudUpload.UploadPathTmpl,
+			OptionDeleteAfter:     legacy.CloudUpload.DeleteAfterUpload,
+			OptionDeleteAllAfter:  legacy.CloudUpload.DeleteAllAfterUpload,
+			OptionUploadTiming:    string(legacy.UploadTiming),
+			OptionFileTypes:       []string{string(FileTypeVideo), string(FileTypeCover)},
 			OptionUploadSubtitles: legacy.CloudUpload.UploadSubtitles,
 		},
 	}
@@ -119,10 +140,10 @@ func ConvertLegacyConfig(legacy *configs.OnRecordFinished) *PipelineConfig {
 		stages = append(stages, StageConfig{
 			Name: StageNameBurnSubtitles,
 			Options: map[string]any{
-				OptionCodec:           legacy.BurnSubtitlesCodec,
-				OptionCrf:             legacy.BurnSubtitlesCrf,
-				OptionPreset:          legacy.BurnSubtitlesPreset,
-				OptionBurnDeleteAss:   legacy.BurnDeleteAss,
+				OptionCodec:            legacy.BurnSubtitlesCodec,
+				OptionCrf:              legacy.BurnSubtitlesCrf,
+				OptionPreset:           legacy.BurnSubtitlesPreset,
+				OptionBurnDeleteAss:    legacy.BurnDeleteAss,
 				OptionBurnDeleteSource: legacy.BurnDeleteSource,
 			},
 		})

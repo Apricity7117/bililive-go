@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/bililive-go/bililive-go/src/pkg/utils"
 )
 
 const (
@@ -16,14 +18,10 @@ const (
 
 var videoExtensions = []string{".flv", ".mkv", ".ts", ".mp4"}
 
-// IsVideo 判断路径是否为录制视频文件。
+// IsVideo 判断路径是否为录制视频文件（兼容无扩展名及末尾纯数字编号的录制文件）。
 func IsVideo(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".flv", ".mkv", ".ts", ".mp4":
-		return true
-	default:
-		return false
-	}
+	_, ok := utils.RecordingVideoBase(filepath.Base(path))
+	return ok
 }
 
 // IsDanmaku 判断路径是否为 ASS/XML 弹幕侧车。
@@ -36,21 +34,24 @@ func IsDanmaku(path string) bool {
 	}
 }
 
-// Base 返回去除扩展名后的文件基名，保留原始大小写。
+// Base 返回去除录制扩展名后的文件基名，保留原始大小写及末尾纯数字编号。
 func Base(path string) string {
-	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	return utils.RecordingBase(filepath.Base(path))
 }
 
 // IsPartBase 判断 videoBase 是否为 rootBase 的录播姬三位序号分段。
 func IsPartBase(videoBase, rootBase string) bool {
-	if !strings.HasPrefix(videoBase, rootBase+"_PART") {
+	if len(videoBase) != len(rootBase)+len("_PART000") {
 		return false
 	}
-	suffix := strings.TrimPrefix(videoBase, rootBase+"_PART")
-	if len(suffix) != 3 {
+	if !strings.HasPrefix(videoBase, rootBase) {
 		return false
 	}
-	for _, r := range suffix {
+	rest := videoBase[len(rootBase):]
+	if !strings.EqualFold(rest[:5], "_PART") {
+		return false
+	}
+	for _, r := range rest[5:] {
 		if r < '0' || r > '9' {
 			return false
 		}
@@ -114,6 +115,19 @@ func ExactSidecarPaths(videoPath string) []string {
 	return []string{filepath.Join(dir, base+".ass"), filepath.Join(dir, base+".xml")}
 }
 
+// PartRootBase 如果 videoBase 是录播姬 PART 分段基名（大小写不敏感），返回其根基名与 true。
+func PartRootBase(videoBase string) (string, bool) {
+	const suffixLen = len("_PART000")
+	if len(videoBase) <= suffixLen {
+		return "", false
+	}
+	root := videoBase[:len(videoBase)-suffixLen]
+	if !IsPartBase(videoBase, root) {
+		return "", false
+	}
+	return root, true
+}
+
 // SidecarPaths 返回视频对应的完整 ASS/XML 关联路径；PART 视频同时包含根基名侧车，
 // 用于上传、展示和删除时避免把同一份弹幕复制成多个 PART 文件。
 // 视频不在新布局中时返回空结果，不回退旧同目录侧车。
@@ -124,11 +138,8 @@ func SidecarPaths(videoPath string) []string {
 	}
 	base := Base(videoPath)
 	bases := []string{base}
-	if idx := strings.LastIndex(base, "_PART"); idx > 0 {
-		root := base[:idx]
-		if IsPartBase(base, root) {
-			bases = append(bases, root)
-		}
+	if root, ok := PartRootBase(base); ok {
+		bases = append(bases, root)
 	}
 	paths := make([]string, 0, len(bases)*2)
 	for _, candidate := range bases {
@@ -153,16 +164,22 @@ func FindAssFile(videoPath string) string {
 // HasVideoForBase 判断基名对应的视频或 PART 分段是否存在。
 // dir 应为新布局 videos/ 目录，由调用方通过 DanmakuDir/VideoDir 定位。
 func HasVideoForBase(dir, base string) bool {
-	for _, ext := range videoExtensions {
-		if _, err := os.Stat(filepath.Join(dir, base+ext)); err == nil {
+	if IsVideo(base) {
+		if fi, err := os.Stat(filepath.Join(dir, base)); err == nil && !fi.IsDir() {
 			return true
 		}
 	}
-	entries, err := os.ReadDir(dir)
+	for _, ext := range videoExtensions {
+		if fi, err := os.Stat(filepath.Join(dir, base+ext)); err == nil && !fi.IsDir() {
+			return true
+		}
+	}
+	listing, err := utils.ReadRecordingDirectory(dir)
 	if err != nil {
 		return false
 	}
-	for _, entry := range entries {
+	target := listing.Key(base)
+	for _, entry := range listing.Entries {
 		if entry.IsDir() {
 			continue
 		}
@@ -170,7 +187,8 @@ func HasVideoForBase(dir, base string) bool {
 		if !IsVideo(name) {
 			continue
 		}
-		if IsPartBase(Base(name), base) {
+		videoBase := listing.Key(Base(name))
+		if videoBase == target || IsPartBase(videoBase, target) {
 			return true
 		}
 	}

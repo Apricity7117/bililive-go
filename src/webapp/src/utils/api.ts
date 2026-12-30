@@ -208,8 +208,9 @@ class API {
      * 获取直播间详细信息和有效配置
      * @param id 直播间id
      */
-    getLiveDetail(id: string) {
-        return utils.requestGet(`${BASE_URL}/lives/${id}`);
+    getLiveDetail(id: string, refreshStreams = false) {
+        const query = refreshStreams ? '?refresh_streams=1' : '';
+        return utils.requestGet(`${BASE_URL}/lives/${id}${query}`);
     }
 
     /**
@@ -276,6 +277,15 @@ class API {
      */
     updateRoomConfigById(liveId: string, updates: any) {
         return utils.requestPatch(`${BASE_URL}/config/rooms/id/${liveId}`, updates);
+    }
+
+    /**
+     * 设置直播间置顶状态
+     * @param liveId 直播间ID
+     * @param pinned 是否置顶
+     */
+    setRoomPinned(liveId: string, pinned: boolean) {
+        return this.updateRoomConfigById(liveId, { pinned });
     }
 
     /**
@@ -361,6 +371,28 @@ class API {
      */
     verifyBilibiliCookie(cookie: string) {
         return utils.requestPost(`${BASE_URL}/bilibili/cookie/verify`, { cookie });
+    }
+
+    /**
+     * 获取斗鱼扫码登录二维码（后端代理）
+     */
+    getDouyuQRCode() {
+        return utils.requestGet(`${BASE_URL}/douyu/qrcode`);
+    }
+
+    /**
+     * 轮询斗鱼扫码登录状态；确认成功后后端自动保存 Cookie
+     * @param code 二维码会话 code
+     */
+    pollDouyuQRCode(code: string) {
+        return utils.requestGet(`${BASE_URL}/douyu/qrcode/poll?code=${encodeURIComponent(code)}`);
+    }
+
+    /**
+     * 获取斗鱼登录 Cookie 的自动续期健康状态（不含任何凭证原文）
+     */
+    getDouyuAuthStatus() {
+        return utils.requestGet(`${BASE_URL}/douyu/auth/status`);
     }
 
     /**

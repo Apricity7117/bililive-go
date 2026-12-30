@@ -1,14 +1,18 @@
 package bilibili
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/hr3lxphr6j/requests"
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
@@ -26,8 +30,18 @@ const (
 	liveApiUrlv2    = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
 	appLiveApiUrlv2 = "https://api.live.bilibili.com/xlive/app-room/v2/index/getRoomPlayInfo"
 	biliAppAgent    = "Bilibili Freedoooooom/MarkII BiliDroid/5.49.0 os/android model/MuMu mobi_app/android build/5490400 channel/dw090 innerVer/5490400 osVer/6.0.1 network/2"
-	biliWebAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/59.0.3071.115 Safari/537.36"
+	// biliWebAgent 是访问 B 站 Web 接口和 CDN 时使用的浏览器 UA。
+	// 过旧的 UA（如 2017 年的 Chrome 59）更容易被风控识别为脚本请求，因此单独维护，
+	// 不改动其他平台共用的 live.CommonUserAgent。
+	biliWebAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+	// hostNameRefreshInterval 是主播名的常规刷新间隔。
+	// 主播名几乎不会变化，没必要每次轮询都多请求一次主播信息接口；
+	// 减少请求量也能降低 api.live.bilibili.com 触发 412 风控的概率。
+	hostNameRefreshInterval = 10 * time.Minute
 )
+
+var biliWebUserAgent = requests.UserAgent(biliWebAgent)
 
 func init() {
 	live.Register(domain, new(builder))
@@ -43,51 +57,116 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 
 type Live struct {
 	internal.BaseLive
-	realID string
+	// realIDMu 保护 realID 读写，realIDGroup 合并并发首次解析请求且不持锁跨网络 I/O。
+	realIDMu    sync.RWMutex
+	realIDGroup singleflight.Group
+	realID      string
+
+	// hostMu 保护下面的主播名缓存字段。
+	hostMu sync.Mutex
+	// hostName 是最近一次成功获取到的主播名。
+	hostName string
+	// hostNameAttemptAt 是最近一次尝试请求主播信息接口的时间（不论成败），
+	// 用于在接口持续失败时也按刷新间隔重试，而不是每次轮询都重试。
+	hostNameAttemptAt time.Time
+	// lastLiveStatus/liveStatusKnown 记录上一次获取到的开播状态，用于在开播瞬间刷新主播名，
+	// 确保录制文件名使用最新的主播名。
+	lastLiveStatus  bool
+	liveStatusKnown bool
+	// forceHostNameRefresh 由用户手动强制刷新设置，下一次 GetInfo 必须重新请求主播名。
+	forceHostNameRefresh bool
 }
 
-func (l *Live) parseRealId() error {
-	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 2 {
-		return live.ErrRoomUrlIncorrect
-	}
-	cookies := l.Options.Cookies.Cookies(l.Url)
+// cookieKVs 把配置中当前直播间域名下的 Cookie 转成键值对，供 requests 使用。
+func (l *Live) cookieKVs(options *live.Options) map[string]string {
 	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
+	if l == nil || l.Url == nil || options == nil || options.Cookies == nil {
+		return cookieKVs
+	}
+	for _, item := range options.Cookies.Cookies(l.Url) {
 		cookieKVs[item.Name] = item.Value
 	}
-	resp, err := l.RequestSession.Get(roomInitUrl, live.CommonUserAgent, requests.Query("id", paths[1]), requests.Cookies(cookieKVs))
+	return cookieKVs
+}
+
+func (l *Live) fetchRealID(options *live.Options) (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 2 || strings.TrimSpace(paths[1]) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	resp, err := l.RequestSession.Get(roomInitUrl, biliWebUserAgent, requests.Query("id", paths[1]), requests.Cookies(l.cookieKVs(options)))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return live.ErrRoomNotExist
+		// 412 等非 200 响应通常是风控拦截，如实报告状态码，避免误报为「房间不存在」。
+		return "", fmt.Errorf("response code %d from room init api", resp.StatusCode)
 	}
 	body, err := resp.Bytes()
 	if err != nil || gjson.GetBytes(body, "code").Int() != 0 {
-		return live.ErrRoomNotExist
+		return "", live.ErrRoomNotExist
 	}
-	l.realID = gjson.GetBytes(body, "data.room_id").String()
-	return nil
+	resolvedID := strings.TrimSpace(gjson.GetBytes(body, "data.room_id").String())
+	if resolvedID == "" {
+		return "", live.ErrRoomNotExist
+	}
+	return resolvedID, nil
+}
+
+func (l *Live) ensureRealID(options *live.Options) (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	l.realIDMu.RLock()
+	id := l.realID
+	l.realIDMu.RUnlock()
+	if id != "" {
+		return id, nil
+	}
+
+	v, err, _ := l.realIDGroup.Do("realID", func() (any, error) {
+		l.realIDMu.RLock()
+		if l.realID != "" {
+			cached := l.realID
+			l.realIDMu.RUnlock()
+			return cached, nil
+		}
+		l.realIDMu.RUnlock()
+
+		resolvedID, err := l.fetchRealID(options)
+		if err != nil {
+			return "", err
+		}
+		l.realIDMu.Lock()
+		l.realID = resolvedID
+		l.realIDMu.Unlock()
+		return resolvedID, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
 }
 
 func (l *Live) GetInfo() (info *live.Info, err error) {
+	if l == nil {
+		return nil, live.ErrRoomUrlIncorrect
+	}
+	options := l.GetOptions()
 	// Parse the short id from URL to full id
-	if l.realID == "" {
-		if err := l.parseRealId(); err != nil {
-			return nil, err
-		}
+	realID, err := l.ensureRealID(options)
+	if err != nil {
+		return nil, err
 	}
-	cookies := l.Options.Cookies.Cookies(l.Url)
-	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
-		cookieKVs[item.Name] = item.Value
-	}
+	cookieKVs := l.cookieKVs(options)
 	resp, err := l.RequestSession.Get(
 		roomApiUrl,
-		live.CommonUserAgent,
-		requests.Query("room_id", l.realID),
+		biliWebUserAgent,
+		requests.Query("room_id", realID),
 		requests.Query("from", "room"),
 		requests.Cookies(cookieKVs),
 	)
@@ -96,7 +175,8 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, live.ErrRoomNotExist
+		// 412 等非 200 响应通常是风控拦截，如实报告状态码，避免误报为「房间不存在」。
+		return nil, fmt.Errorf("response code %d from room api", resp.StatusCode)
 	}
 	body, err := resp.Bytes()
 	if err != nil {
@@ -105,45 +185,122 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 	if gjson.GetBytes(body, "code").Int() != 0 {
 		return nil, live.ErrRoomNotExist
 	}
+	// 缺失的字段会被 gjson 读成 0，等同于「未开播」。响应不完整时必须报错让监听器保留上次状态，
+	// 否则正在录制的房间会被误判为下播而中断录制。
+	liveStatus := gjson.GetBytes(body, "data.live_status")
+	if liveStatus.Type != gjson.Number {
+		return nil, fmt.Errorf("invalid live_status %q from room api", liveStatus.Raw)
+	}
 
 	info = &live.Info{
 		Live:      l,
 		RoomName:  gjson.GetBytes(body, "data.title").String(),
-		Status:    gjson.GetBytes(body, "data.live_status").Int() == 1,
-		AudioOnly: l.Options.AudioOnly,
+		Status:    liveStatus.Int() == 1,
+		AudioOnly: options != nil && options.AudioOnly,
 	}
 
-	resp, err = l.RequestSession.Get(userApiUrl, live.CommonUserAgent, requests.Query("roomid", l.realID))
+	hostName, err := l.resolveHostName(realID, cookieKVs, info.Status)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("response code %d from user api", resp.StatusCode)
-	}
-	body, err = resp.Bytes()
-	if err != nil {
-		return nil, err
-	}
-	if gjson.GetBytes(body, "code").Int() != 0 {
-		return nil, fmt.Errorf("error code %d from user api", gjson.GetBytes(body, "code").Int())
-	}
-
-	info.HostName = gjson.GetBytes(body, "data.info.uname").String()
+	info.HostName = hostName
 	return info, nil
 }
 
-func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
-	if l.realID == "" {
-		if err := l.parseRealId(); err != nil {
-			return nil, err
+// RequestFreshInfo 让下一次 GetInfo 重新请求主播信息接口，供用户手动强制刷新使用；
+// 请求失败时仍沿用缓存的主播名。
+func (l *Live) RequestFreshInfo() {
+	if l == nil {
+		return
+	}
+	l.hostMu.Lock()
+	l.forceHostNameRefresh = true
+	l.hostMu.Unlock()
+}
+
+// resolveHostName 返回主播名，按需请求主播信息接口。
+//
+// 开播状态和标题已经由房间接口拿到，主播信息接口只用来补充主播名，因此：
+//   - 已有主播名时，只在超过刷新间隔、刚开播或用户手动强制刷新时重新请求，其余轮询直接复用缓存；
+//   - 已有主播名但刷新失败（如偶发 412）时，沿用旧主播名，不丢弃本次的开播状态；
+//   - 从未拿到主播名时仍返回错误：录制文件名模板依赖主播名，宁可这次不更新状态，
+//     也不能用空主播名生成录制路径。
+func (l *Live) resolveHostName(realID string, cookieKVs map[string]string, living bool) (string, error) {
+	now := time.Now()
+
+	l.hostMu.Lock()
+	cached := l.hostName
+	justWentLive := living && (!l.liveStatusKnown || !l.lastLiveStatus)
+	l.lastLiveStatus = living
+	l.liveStatusKnown = true
+	needRefresh := cached == "" || justWentLive || l.forceHostNameRefresh ||
+		now.Sub(l.hostNameAttemptAt) >= hostNameRefreshInterval
+	if needRefresh {
+		l.hostNameAttemptAt = now
+		l.forceHostNameRefresh = false
+	}
+	l.hostMu.Unlock()
+
+	if !needRefresh {
+		return cached, nil
+	}
+
+	hostName, err := l.fetchHostName(realID, cookieKVs)
+	if err != nil {
+		if cached == "" {
+			return "", err
 		}
+		l.GetLogger().WithError(err).Warn("获取主播名失败，沿用上次获取的主播名")
+		return cached, nil
 	}
-	cookies := l.Options.Cookies.Cookies(l.Url)
-	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
-		cookieKVs[item.Name] = item.Value
+
+	l.hostMu.Lock()
+	l.hostName = hostName
+	l.hostMu.Unlock()
+	return hostName, nil
+}
+
+// fetchHostName 请求主播信息接口获取主播名。
+func (l *Live) fetchHostName(realID string, cookieKVs map[string]string) (string, error) {
+	resp, err := l.RequestSession.Get(
+		userApiUrl,
+		biliWebUserAgent,
+		requests.Query("roomid", realID),
+		requests.Cookies(cookieKVs),
+	)
+	if err != nil {
+		return "", err
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("response code %d from user api", resp.StatusCode)
+	}
+	body, err := resp.Bytes()
+	if err != nil {
+		return "", err
+	}
+	if code := gjson.GetBytes(body, "code").Int(); code != 0 {
+		return "", fmt.Errorf("error code %d from user api", code)
+	}
+	hostName := gjson.GetBytes(body, "data.info.uname").String()
+	if hostName == "" {
+		// 接口成功但没有主播名同样视为失败，交给调用方沿用缓存或报错，
+		// 不能让空主播名进入录制路径。
+		return "", errors.New("empty uname from user api")
+	}
+	return hostName, nil
+}
+
+func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
+	if l == nil {
+		return nil, live.ErrRoomUrlIncorrect
+	}
+	options := l.GetOptions()
+	realID, err := l.ensureRealID(options)
+	if err != nil {
+		return nil, err
+	}
+	cookieKVs := l.cookieKVs(options)
 
 	config := configs.GetCurrentConfig()
 	if config == nil {
@@ -159,11 +316,11 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 		}
 	}
 	apiUrl := liveApiUrlv2
-	query := fmt.Sprintf("?room_id=%s&protocol=0,1&format=0,1,2&codec=0,1&qn=%d&platform=web&ptype=8&dolby=5&panorama=1", l.realID, qn)
-	agent := live.CommonUserAgent
+	query := fmt.Sprintf("?room_id=%s&protocol=0,1&format=0,1,2&codec=0,1&qn=%d&platform=web&ptype=8&dolby=5&panorama=1", realID, qn)
+	agent := biliWebUserAgent
 
 	// for audio only use android api
-	if l.Options.AudioOnly {
+	if options != nil && options.AudioOnly {
 		params := map[string]string{
 			"appkey":      "iVGUTjsxvpLeuDCf",
 			"build":       "6310200",
@@ -175,8 +332,8 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 			"only_audio":  "1",
 			"platform":    "android",
 			"protocol":    "0,1",
-			"room_id":     l.realID,
-			"qn":          strconv.Itoa(l.Options.Quality),
+			"room_id":     realID,
+			"qn":          strconv.Itoa(options.Quality),
 		}
 		values := url.Values{}
 		for key, value := range params {
@@ -193,15 +350,71 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, live.ErrRoomNotExist
+		return nil, fmt.Errorf("response code %d from play info api", resp.StatusCode)
 	}
 	body, err := resp.Bytes()
 	if err != nil {
 		return nil, err
 	}
 
+	return l.parseStreamInfos(body, options)
+}
+
+// resolveStreamFormat 根据 B 站流协议名与格式名推导规范化的流格式。
+// 返回空字符串表示无法识别或不支持的格式（如 bilipc 等非标准协议流）。
+func resolveStreamFormat(protocolName, formatName string) string {
+	if protocolName == "http_hls" || formatName == "fmp4" {
+		return "hls"
+	}
+	if formatName == "flv" {
+		return "flv"
+	}
+	return ""
+}
+
+// isSupportedStreamURL 判断流地址是否为受支持的 http/https 协议且包含有效主机名。
+// 用于过滤 bilipc:// 等非标准协议，避免传入下载器后立即失败并残留 0 字节文件。
+func isSupportedStreamURL(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseSupportedStreamURLs 拼装并解析 url_info 列表，仅保留受支持的 http/https 流地址。
+// 返回合法流地址列表以及被过滤/跳过的无效条目数量。
+func parseSupportedStreamURLs(baseURL string, urlInfos []gjson.Result) (urls []*url.URL, filteredCount int) {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		return nil, len(urlInfos)
+	}
+	urls = make([]*url.URL, 0, len(urlInfos))
+	for _, urlInfo := range urlInfos {
+		host := strings.TrimSpace(urlInfo.Get("host").String())
+		extra := urlInfo.Get("extra").String()
+		if host == "" {
+			filteredCount++
+			continue
+		}
+		u, err := url.Parse(host + baseURL + extra)
+		if err != nil || !isSupportedStreamURL(u) {
+			filteredCount++
+			continue
+		}
+		urls = append(urls, u)
+	}
+	return urls, filteredCount
+}
+
+func (l *Live) parseStreamInfos(body []byte, options *live.Options) (infos []*live.StreamUrlInfo, err error) {
 	// 获取所有可用流
 	infos = make([]*live.StreamUrlInfo, 0)
+	skippedUnsupported := 0
 
 	// 解析所有stream、format、codec组合
 	gjson.GetBytes(body, "data.playurl_info.playurl.stream").ForEach(func(_, streamValue gjson.Result) bool {
@@ -222,12 +435,11 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 					return true // 继续下一个codec
 				}
 
-				// 确定格式类型
-				format := ""
-				if protocolName == "http_hls" || formatName == "fmp4" {
-					format = "hls"
-				} else if formatName == "flv" {
-					format = "flv"
+				// 确定格式类型，跳过无法识别格式的流（format 为空，通常为 bilipc 等非标准协议流）
+				format := resolveStreamFormat(protocolName, formatName)
+				if format == "" {
+					skippedUnsupported += len(urlInfos)
+					return true // 继续下一个codec
 				}
 
 				// 解析编码
@@ -239,24 +451,10 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 					codec = "h265"
 				}
 
-				// 构建URLs
-				urlStrings := make([]string, 0, len(urlInfos))
-				for _, urlInfo := range urlInfos {
-					host := urlInfo.Get("host").String()
-					extra := urlInfo.Get("extra").String()
-					if host != "" && baseURL != "" {
-						fullURL := host + baseURL + extra
-						urlStrings = append(urlStrings, fullURL)
-					}
-				}
-
-				if len(urlStrings) == 0 {
-					return true
-				}
-
-				// 生成URL
-				urls, err := utils.GenUrls(urlStrings...)
-				if err != nil {
+				// 构建并过滤受支持的 http/https URLs
+				urls, filtered := parseSupportedStreamURLs(baseURL, urlInfos)
+				skippedUnsupported += filtered
+				if len(urls) == 0 {
 					return true
 				}
 
@@ -272,7 +470,7 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 							Quality:              quality,
 							Format:               format,
 							Codec:                codec,
-							HeadersForDownloader: l.getHeadersForDownloader(),
+							HeadersForDownloader: l.getHeadersForDownloader(options),
 
 							// 填充用于前端流选择的属性
 							AttributesForStreamSelect: map[string]string{
@@ -298,36 +496,67 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 		return true // 继续下一个stream
 	})
 
-	// 如果没有获取到任何流，使用旧的单流逻辑作为fallback
-	if len(infos) == 0 {
-		l.GetLogger().Warn("主解析逻辑未获取到任何流，使用 fallback 逻辑")
-		urlStrings := make([]string, 0, 4)
-		addr := ""
-
-		if l.Options.Quality == 0 && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
-			addr = "data.playurl_info.playurl.stream.1.format.1.codec.1" // hevc m3u8
-			l.GetLogger().Debug("fallback: 选择 HEVC M3U8 流")
-		} else {
-			addr = "data.playurl_info.playurl.stream.0.format.0.codec.0" // avc flv
-			l.GetLogger().Debug("fallback: 选择 AVC FLV 流")
+	// 如果没有获取到任何流，但响应中确实存在 stream 节点，尝试单流逻辑作为 fallback（例如响应缺失 accept_qn）。
+	// fallback 同样校验格式与 http/https 协议，防止已过滤的 bilipc 等非标准流重新漏出。
+	if len(infos) == 0 && gjson.GetBytes(body, "data.playurl_info.playurl.stream.#").Int() > 0 {
+		if logger := l.GetLogger(); logger != nil {
+			logger.Warn("主解析逻辑未获取到任何流，使用 fallback 逻辑")
 		}
-
-		baseURL := gjson.GetBytes(body, addr+".base_url").String()
-		gjson.GetBytes(body, addr+".url_info").ForEach(func(_, value gjson.Result) bool {
-			hosts := gjson.Get(value.String(), "host").String()
-			queries := gjson.Get(value.String(), "extra").String()
-			urlStrings = append(urlStrings, hosts+baseURL+queries)
-			return true
-		})
-
-		urls, err := utils.GenUrls(urlStrings...)
-		if err != nil {
-			return nil, err
+		if (options == nil || options.Quality == 0) && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
+			if logger := l.GetLogger(); logger != nil {
+				logger.Debug("fallback: 尝试 HEVC M3U8 流")
+			}
+			infos = l.extractFallbackStreamInfos(
+				body,
+				"data.playurl_info.playurl.stream.1",
+				"data.playurl_info.playurl.stream.1.format.1",
+				"data.playurl_info.playurl.stream.1.format.1.codec.1",
+				options,
+			)
 		}
-		infos = utils.GenUrlInfos(urls, l.getHeadersForDownloader())
+		if len(infos) == 0 {
+			if logger := l.GetLogger(); logger != nil {
+				logger.Debug("fallback: 尝试 AVC FLV 流")
+			}
+			infos = l.extractFallbackStreamInfos(
+				body,
+				"data.playurl_info.playurl.stream.0",
+				"data.playurl_info.playurl.stream.0.format.0",
+				"data.playurl_info.playurl.stream.0.format.0.codec.0",
+				options,
+			)
+		}
 	}
 
-	return
+	if len(infos) == 0 {
+		if skippedUnsupported > 0 {
+			return nil, fmt.Errorf("未找到受支持的哔哩哔哩 HTTP/HTTPS 直播流（已过滤 %d 个不支持格式或协议的候选）", skippedUnsupported)
+		}
+		return nil, fmt.Errorf("未获取到可用的哔哩哔哩直播流")
+	}
+
+	return infos, nil
+}
+
+// extractFallbackStreamInfos 从指定节点提取受支持的单流 fallback 列表。
+func (l *Live) extractFallbackStreamInfos(body []byte, streamPath, formatPath, codecPath string, options *live.Options) []*live.StreamUrlInfo {
+	protocolName := gjson.GetBytes(body, streamPath+".protocol_name").String()
+	formatName := gjson.GetBytes(body, formatPath+".format_name").String()
+	fallbackFormat := resolveStreamFormat(protocolName, formatName)
+	if fallbackFormat == "" {
+		return nil
+	}
+	baseURL := gjson.GetBytes(body, codecPath+".base_url").String()
+	urlInfos := gjson.GetBytes(body, codecPath+".url_info").Array()
+	urls, _ := parseSupportedStreamURLs(baseURL, urlInfos)
+	if len(urls) == 0 {
+		return nil
+	}
+	infos := utils.GenUrlInfos(urls, l.getHeadersForDownloader(options))
+	for _, info := range infos {
+		info.Format = fallbackFormat
+	}
+	return infos
 }
 
 // getQualityName 根据清晰度代码返回清晰度名称
@@ -373,16 +602,20 @@ func (l *Live) GetPlatformCNName() string {
 
 // GetRealID returns the resolved real room ID, resolving short IDs if necessary.
 func (l *Live) GetRealID() string {
-	if l.realID == "" {
-		l.parseRealId()
+	if l == nil {
+		return ""
 	}
-	return l.realID
+	realID, err := l.ensureRealID(l.GetOptions())
+	if err != nil {
+		return ""
+	}
+	return realID
 }
 
-func (l *Live) getHeadersForDownloader() map[string]string {
+func (l *Live) getHeadersForDownloader(options *live.Options) map[string]string {
 	agent := biliWebAgent
 	referer := l.GetRawUrl()
-	if l.Options.AudioOnly {
+	if options != nil && options.AudioOnly {
 		agent = biliAppAgent
 		referer = ""
 	}

@@ -101,6 +101,7 @@ func (d *DanmakuRecorder) Start(ctx context.Context) error {
 	}
 
 	d.client = c
+	d.stopDone = make(chan struct{})
 	d.running = true
 	d.logger.Info("弹幕录制已启动")
 
@@ -112,24 +113,40 @@ func (d *DanmakuRecorder) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop 停止弹幕录制
+// Stop 停止弹幕录制；并发调用方均会等待所有弹幕文件刷盘关闭后再返回。
 func (d *DanmakuRecorder) Stop() {
-	w := d.stopBase()
-	if w == nil {
+	d.mu.Lock()
+	if !d.running {
+		done := d.stopDone
+		d.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
+	d.running = false
+	w := d.writers
+	d.writers = nil
 	c := d.client
 	d.client = nil
+	done := d.stopDone
+	d.mu.Unlock()
 
 	if c != nil {
 		c.Stop()
 	}
+	d.eventsWg.Wait()
 	d.closeWriters(w)
+	if done != nil {
+		close(done)
+	}
 	count := d.GetCount()
 	files := d.OutputFiles()
-	if count > 0 {
-		d.logger.Infof("弹幕录制已停止，共录制 %d 条弹幕，输出文件: %v", count, files)
-	} else {
-		d.logger.Infof("弹幕录制已停止，未收到弹幕，输出文件: %v", files)
+	if d.logger != nil {
+		if count > 0 {
+			d.logger.Infof("弹幕录制已停止，共录制 %d 条弹幕，输出文件: %v", count, files)
+		} else {
+			d.logger.Infof("弹幕录制已停止，未收到弹幕，输出文件: %v", files)
+		}
 	}
 }

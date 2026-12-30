@@ -17,12 +17,14 @@ const DEFAULT_DANMAKU: DanmakuConfig = {
   scroll_time: 10,
   resolution: '1920x1080',
   outline: 1,
-  opacity: 128,
+  opacity: 255,
   record_gift: true,
   record_douyu_gift: true,
   record_douyin_gift: true,
+  record_huya_gift: true,
   record_guard: true,
   record_super_chat: true,
+  show_username: false,
   guard_position: 'bottom-left',
   sc_position: 'bottom-left',
 };
@@ -41,8 +43,10 @@ interface DanmakuConfig {
   record_gift: boolean;
   record_douyu_gift: boolean;
   record_douyin_gift: boolean;
+  record_huya_gift: boolean;
   record_guard: boolean;
   record_super_chat: boolean;
+  show_username: boolean;
   guard_position: string;
   sc_position: string;
 }
@@ -74,6 +78,20 @@ interface RoomInfo {
   };
 }
 
+// 支持弹幕录制的平台
+const DANMAKU_PLATFORMS: Record<string, string> = {
+  bilibili: '哔哩哔哩',
+  douyin: '抖音',
+  douyu: '斗鱼',
+  huya: '虎牙',
+};
+
+const GIFT_FIELDS = {
+  douyu: 'record_douyu_gift',
+  douyin: 'record_douyin_gift',
+  huya: 'record_huya_gift',
+} as const;
+
 const DanmakuParamForm: React.FC<{
   initialValues?: Partial<DanmakuConfig> | null;
   globalDefaults?: DanmakuConfig;
@@ -84,10 +102,9 @@ const DanmakuParamForm: React.FC<{
   danmakuEnable?: boolean;
   label?: string;
   isRoom?: boolean;
-  showBilibiliContent?: boolean;
-  showDouyuContent?: boolean;
-  showDouyinContent?: boolean;
-}> = ({ initialValues, globalDefaults, onSave, onReset, loading, showEnable, danmakuEnable, label, isRoom, showBilibiliContent, showDouyuContent, showDouyinContent }) => {
+  platformKey?: string;
+  platformDefaults?: Partial<DanmakuConfig>;
+}> = ({ initialValues, globalDefaults, onSave, onReset, loading, showEnable, danmakuEnable, label, isRoom, platformKey, platformDefaults }) => {
   const [form] = Form.useForm();
   const formats = Form.useWatch(['danmaku', 'formats'], form) || ['ass'];
 
@@ -98,10 +115,11 @@ const DanmakuParamForm: React.FC<{
       danmaku_enable: danmakuEnable ?? false,
       danmaku: {
         ...baseDefaults,
+        ...platformDefaults,
         ...initialValues,
       },
     });
-  }, [initialValues, danmakuEnable, form, baseDefaults]);
+  }, [initialValues, danmakuEnable, form, baseDefaults, platformDefaults]);
 
   const handleSave = async () => {
     try {
@@ -235,14 +253,19 @@ const DanmakuParamForm: React.FC<{
           <InputNumber min={0} max={4} style={{ width: '100%' }} />
         </Form.Item>
         <Form.Item
-          label={<span>背景透明度 <span style={{ fontWeight: 400, fontSize: 12, color: '#999' }}>弹幕文字背景的不透明程度，0 完全透明，255 完全不透明</span></span>}
+          label={<span>文字透明度 <span style={{ fontWeight: 400, fontSize: 12, color: '#999' }}>弹幕文字本身的不透明程度，0 完全透明，255 完全不透明（仅影响滚动弹幕与礼物，SC/上舰色块不变）</span></span>}
           name={['danmaku', 'opacity']}
           rules={[{ type: 'number', min: 0, max: 255, message: '0~255' }]}>
           <InputNumber min={0} max={255} style={{ width: '100%' }} />
         </Form.Item>
+        <Form.Item
+          label={<span>显示弹幕发送人 <span style={{ fontWeight: 400, fontSize: 12, color: '#999' }}>开启后 ASS 字幕与弹幕面板显示发送人昵称，关闭则不写入昵称</span></span>}
+          name={['danmaku', 'show_username']} valuePropName="checked">
+          <Switch />
+        </Form.Item>
       </div>
 
-      {showBilibiliContent && (
+      {(!platformKey || platformKey === 'bilibili') && (
         <Collapse
           defaultActiveKey={[]}
           size="small"
@@ -298,55 +321,35 @@ const DanmakuParamForm: React.FC<{
         />
       )}
 
-      {showDouyuContent && (
+      {Object.entries(GIFT_FIELDS).map(([key, field]) => (!platformKey || platformKey === key) && (
         <Collapse
+          key={key}
           defaultActiveKey={[]}
           size="small"
           style={{ marginBottom: 16 }}
           items={[{
-            key: 'douyu-content',
-            label: '斗鱼录制内容',
+            key,
+            label: DANMAKU_PLATFORMS[key] + '录制内容',
             children: (
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 24px' }}>
                 <Form.Item
                   label={<span>礼物消息 <span style={{ fontWeight: 400, fontSize: 12, color: '#999' }}>用户赠送礼物的通知</span></span>}
-                  name={['danmaku', 'record_douyu_gift']} valuePropName="checked">
+                  name={['danmaku', field]} valuePropName="checked">
                   <Switch />
                 </Form.Item>
               </div>
             ),
           }]}
         />
-      )}
-
-      {showDouyinContent && (
-        <Collapse
-          defaultActiveKey={[]}
-          size="small"
-          style={{ marginBottom: 16 }}
-          items={[{
-            key: 'douyin-content',
-            label: '抖音录制内容',
-            children: (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 24px' }}>
-                <Form.Item
-                  label={<span>礼物消息 <span style={{ fontWeight: 400, fontSize: 12, color: '#999' }}>用户赠送礼物的通知</span></span>}
-                  name={['danmaku', 'record_douyin_gift']} valuePropName="checked">
-                  <Switch />
-                </Form.Item>
-              </div>
-            ),
-          }]}
-        />
-      )}
+      ))}
       <Form.Item style={{ marginBottom: 0 }}>
         <Space>
           <Button type="primary" onClick={handleSave} loading={loading}>
             保存
           </Button>
           <Popconfirm
-            title={isRoom ? '恢复为全局默认？' : '恢复为系统默认？'}
-            description={isRoom ? '将清除房间级弹幕配置，使用全局设置' : '将重置所有弹幕参数为系统默认值'}
+            title={isRoom ? '恢复继承设置？' : '恢复为系统默认？'}
+            description={isRoom ? '将清除房间级弹幕配置，继承平台和全局设置' : '将重置所有弹幕参数为系统默认值'}
             onConfirm={handleReset}
             okText="确认"
             cancelText="取消"
@@ -359,13 +362,6 @@ const DanmakuParamForm: React.FC<{
       </Form.Item>
     </Form>
   );
-};
-
-// 支持弹幕录制的平台
-const DANMAKU_PLATFORMS: Record<string, string> = {
-  bilibili: '哔哩哔哩',
-  douyin: '抖音',
-  douyu: '斗鱼',
 };
 
 const DanmakuSettings: React.FC = () => {
@@ -485,8 +481,6 @@ const DanmakuSettings: React.FC = () => {
   };
 
   const BILIBILI_DANMAKU_FIELDS = ['record_gift', 'record_guard', 'record_super_chat', 'guard_position', 'sc_position'];
-  const DOUYU_DANMAKU_FIELDS = ['record_douyu_gift'];
-  const DOUYIN_DANMAKU_FIELDS = ['record_douyin_gift'];
 
   const filterDanmakuByPlatform = (danmaku: Record<string, any>, platformKey: string): Record<string, any> => {
     if (!danmaku) return danmaku;
@@ -494,11 +488,8 @@ const DanmakuSettings: React.FC = () => {
     if (platformKey !== 'bilibili') {
       for (const f of BILIBILI_DANMAKU_FIELDS) delete result[f];
     }
-    if (platformKey !== 'douyu') {
-      for (const f of DOUYU_DANMAKU_FIELDS) delete result[f];
-    }
-    if (platformKey !== 'douyin') {
-      for (const f of DOUYIN_DANMAKU_FIELDS) delete result[f];
+    for (const [key, field] of Object.entries(GIFT_FIELDS)) {
+      if (platformKey !== key) delete result[field];
     }
     return result;
   };
@@ -524,7 +515,7 @@ const DanmakuSettings: React.FC = () => {
         danmaku_enable: null,
         danmaku: null,
       });
-      message.success('已恢复为全局默认配置');
+      message.success('已恢复继承平台和全局设置');
       await loadData();
     } catch (error: any) {
       message.error('恢复失败: ' + (error?.message || '未知错误'));
@@ -549,9 +540,6 @@ const DanmakuSettings: React.FC = () => {
           onSave={handleSaveGlobal}
           loading={saving}
           label="全局弹幕"
-          showBilibiliContent
-          showDouyuContent
-          showDouyinContent
         />
       </Card>
 
@@ -640,6 +628,7 @@ const DanmakuSettings: React.FC = () => {
 
       {Object.keys(DANMAKU_PLATFORMS).map((platformKey) => {
         const rooms = platformRooms[platformKey];
+        const platformConfig = config?.platform_configs?.[platformKey];
         if (!rooms || rooms.length === 0) return null;
         return (
           <Card key={platformKey} title={`房间设置 (${DANMAKU_PLATFORMS[platformKey]})`} size="small" style={{ marginBottom: 16 }}>
@@ -656,16 +645,15 @@ const DanmakuSettings: React.FC = () => {
                   <DanmakuParamForm
                     initialValues={room.room_config?.danmaku}
                     globalDefaults={config?.danmaku}
-                    danmakuEnable={room.room_config?.danmaku_enable ?? config?.danmaku_enable}
+                    danmakuEnable={room.room_config?.danmaku_enable ?? platformConfig?.danmaku_enable ?? config?.danmaku_enable}
                     showEnable
                     onSave={(values) => handleSaveRoom(room.live_id, values, platformKey)}
                     onReset={() => handleResetRoom(room.live_id)}
                     loading={saving}
                     label={room.host_name || '房间弹幕'}
                     isRoom
-                    showBilibiliContent={platformKey === 'bilibili'}
-                    showDouyuContent={platformKey === 'douyu'}
-                    showDouyinContent={platformKey === 'douyin'}
+                    platformKey={platformKey}
+                    platformDefaults={platformConfig?.danmaku}
                   />
                 ),
               }))}

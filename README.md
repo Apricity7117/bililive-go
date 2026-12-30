@@ -146,6 +146,15 @@ cookies:
 在网页中即使保存配置成功也不一定表示相应的配置会立即生效。
 有些配置需要停止监控后再重新开始监控才会生效，有些配置也许要重启程序才会生效。
 
+“直播间设置”中的仅录制音频、清晰度和昵称保存后会同步到运行中的直播间，新参数从下一次录制开始采用；正在写入的录制文件不会中途切换格式。需要立即采用时，可停止并重新开始录制。
+在程序外直接编辑配置文件不会自动重载，需要重启程序。
+
+### 虎牙弹幕录制
+
+在网页的 `弹幕` 页面开启全局或虎牙房间的 `录制弹幕`，下次录制时会生成与视频同名的 `.ass` 字幕。展开正在录制的直播间，点击 `实时弹幕` 即可查看新消息。数字房间号和别名链接都可使用，无需登录虎牙。
+
+`虎牙录制内容` 中的 `礼物消息` 默认开启，关闭后只录制普通弹幕。使用 YAML 时，对应的配置项为 `danmaku_enable` 和 `danmaku.record_huya_gift`。字幕和实时面板默认隐藏昵称，可通过 `显示弹幕发送人`（`danmaku.show_username`）开启。
+
 ## 网页播放器
 
 点击对应直播间行右边的 `文件` 链接可以跳转到对应直播间的录播目录中。  
@@ -187,11 +196,16 @@ https://github.com/bililive-go/bililive-go/wiki/Install-Linux
 
 ### docker
 
-使用 https://hub.docker.com/r/chigusa/bililive-go 镜像创建容器运行。
+使用 https://hub.docker.com/r/chigusa/bililive-go 镜像创建容器运行，也可使用 GHCR 镜像 `ghcr.io/bililive-go/bililive-go`。
 
 例如：
 ```
 docker run --restart=always -v ~/config.yml:/etc/bililive-go/config.yml -v ~/Videos:/srv/bililive -p 8080:8080 -d chigusa/bililive-go
+```
+
+如果无法访问 Docker Hub，可使用 GHCR 镜像：
+```
+docker run --restart=always -v ~/config.yml:/etc/bililive-go/config.yml -v ~/Videos:/srv/bililive -p 8080:8080 -d ghcr.io/bililive-go/bililive-go
 ```
 
 ### docker compose
@@ -293,6 +307,12 @@ cp .vscode/tasks.example.json .vscode/tasks.json
 > 模板更新时，可对比 `.example.json` 的变更手动合并。
 
 详细的调试配置说明见 [test/README.md](test/README.md)。
+
+### 仓库级 AI Skills
+
+Claude Code 与 Codex 可使用仓库内的 Skills 辅助执行特定开发流程：
+
+- [本地自动升级测试 Skill](.agents/skills/test-local-update/SKILL.md) — 启动 Mock 版本 API，提供本机二进制或已有升级包，并验证主程序、Launcher、容器或 NAS 的自动升级流程。
 
 ### 构建命令
 

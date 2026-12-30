@@ -17,7 +17,7 @@ import (
 // 当设置时，每条弹幕/礼物/SC/舰长消息都会同时通过此回调广播。
 type DanmakuBroadcastCallback func(msgType, username, content string, extra map[string]interface{})
 
-// baseRecorder 提供三个平台弹幕录制器的公共字段和方法。
+// baseRecorder 提供各平台弹幕录制器的公共字段和方法。
 type baseRecorder struct {
 	mu           sync.Mutex
 	running      bool
@@ -31,6 +31,7 @@ type baseRecorder struct {
 	startAt      time.Time
 	broadcastCb  DanmakuBroadcastCallback
 	eventsWg     sync.WaitGroup
+	stopDone     chan struct{}
 	metadata     XMLMetadata
 }
 
@@ -216,6 +217,16 @@ func (b *baseRecorder) SetBroadcastCallback(cb DanmakuBroadcastCallback) {
 	b.broadcastCb = cb
 }
 
+// displayName 按 show_username 开关决定写入 ASS 与广播到前端的发送人昵称；
+// 关闭时返回空串，AssWriter 各 Add* 方法与弹幕面板据此省略昵称。
+// XML 作为结构化存档格式始终保留原始发送人。
+func (b *baseRecorder) displayName(username string) string {
+	if b.cfg.ShowUsername == nil || !*b.cfg.ShowUsername {
+		return ""
+	}
+	return username
+}
+
 func (b *baseRecorder) addEvent(event Event, broadcastType string, extra map[string]interface{}) {
 	b.mu.Lock()
 	if !b.running || len(b.writers) == 0 {
@@ -225,6 +236,7 @@ func (b *baseRecorder) addEvent(event Event, broadcastType string, extra map[str
 	b.eventsWg.Add(1)
 	defer b.eventsWg.Done()
 	event = NormalizeEvent(event)
+	shownUsername := b.displayName(event.Username)
 	writers := append([]eventWriter(nil), b.writers...)
 	b.count++
 	callback := b.broadcastCb
@@ -238,7 +250,11 @@ func (b *baseRecorder) addEvent(event Event, broadcastType string, extra map[str
 		if failed {
 			continue
 		}
-		if err := writer.WriteEvent(event); err != nil {
+		writerEvent := event
+		if writer.Format() == configs.DanmakuFormatASS {
+			writerEvent.Username = shownUsername
+		}
+		if err := writer.WriteEvent(writerEvent); err != nil {
 			b.mu.Lock()
 			if b.writerErrors == nil {
 				b.writerErrors = make(map[string]string)
@@ -253,7 +269,7 @@ func (b *baseRecorder) addEvent(event Event, broadcastType string, extra map[str
 		}
 	}
 	if callback != nil {
-		callback(broadcastType, event.Username, event.TextOrName(), extra)
+		callback(broadcastType, shownUsername, event.TextOrName(), extra)
 	}
 }
 

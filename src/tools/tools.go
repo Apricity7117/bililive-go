@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,6 @@ import (
 	blog "github.com/bililive-go/bililive-go/src/log"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
-	"github.com/tidwall/gjson"
 
 	"github.com/kira1928/remotetools/pkg/tools"
 )
@@ -497,8 +497,23 @@ func SyncBuiltInTools(targetToolFolder string) (err error) {
 		"biliLive-tools",
 	} {
 		var tool tools.Tool
-		tool, err = api.GetTool(toolName)
+		switch toolName {
+		case "node":
+			var btools tools.Tool
+			btools, err = getBTools(api)
+			if err == nil {
+				tool, err = getBToolsNode(api, btools.GetVersion())
+			}
+		case "biliLive-tools":
+			tool, err = getBTools(api)
+		default:
+			tool, err = api.GetTool(toolName)
+		}
 		if err != nil {
+			// 配对失败时立即中止，避免后续清理删除仍需使用的 Node。
+			if toolName == "node" {
+				return err
+			}
 			blog.GetLogger().WithError(err).Warn("failed to get built-in tool:", toolName)
 			continue
 		}
@@ -657,53 +672,74 @@ func superviseBTools() {
 	}
 }
 
+// buildBToolsEnv 基于 base 构造 bililive-tools 的环境变量，并把 node 目录加到 PATH 最前面。
+// 必须继承 HOME 等变量：Docker 中以不在 /etc/passwd 里的 PUID 运行时，node 缺少 HOME 会回退到
+// passwd 查询并抛出 uv_os_homedir ENOENT，导致 bililive-tools 反复崩溃重启（#1241）。
+// 但会改变 node 或 bililive-tools 行为的变量（NODE_*、BILILIVE_TOOLS_*）不传递，
+// 例如 BILILIVE_TOOLS_PASSKEY 会覆盖 appConfig.json 中的 passKey，导致与 BToolsAuthToken 不匹配。
+// Docker 镜像中的 IS_DOCKER、PORT 也会被继承：前者只影响 bililive-tools 未使用的录制/webhook 默认路径，
+// 后者不会被读取（端口来自 appConfig.json）。
+func buildBToolsEnv(base []string, nodeFolder, goos string) []string {
+	isPathKey := func(key string) bool { return key == "PATH" }
+	if goos == "windows" {
+		// Windows 环境变量名不区分大小写，通常写作 Path
+		isPathKey = func(key string) bool { return strings.EqualFold(key, "PATH") }
+	}
+
+	env := make([]string, 0, len(base)+1)
+	var basePath string
+	for _, kv := range base {
+		key, value, _ := strings.Cut(kv, "=")
+		if isPathKey(key) {
+			basePath = value
+			continue
+		}
+		upperKey := strings.ToUpper(key)
+		if strings.HasPrefix(upperKey, "NODE_") || strings.HasPrefix(upperKey, "BILILIVE_TOOLS_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	path := nodeFolder
+	if basePath != "" {
+		// 原 PATH 为空时不追加分隔符，避免产生空路径段（等价于把当前目录加入搜索路径）
+		path += string(os.PathListSeparator) + basePath
+	}
+	return append(env, "PATH="+path)
+}
+
 func startBTools() error {
 	// 设置状态为正在启动
 	currentBToolsStatus.Store(int32(BToolsStatusStarting))
 
-	// bililive-tools 依赖 node 环境
-	err := DownloadIfNecessary("node")
-	if err != nil {
-		currentBToolsStatus.Store(int32(BToolsStatusFailed))
-		return fmt.Errorf("failed to install node: %w", err)
-	}
 	api := tools.Get()
 	if api == nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return errors.New("failed to get remotetools API instance")
 	}
-
-	node, err := api.GetTool("node")
+	btools, err := getBTools(api)
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return err
 	}
-	if !node.DoesToolExist() {
-		err = node.Install()
-		if err != nil {
-			currentBToolsStatus.Store(int32(BToolsStatusFailed))
-			return err
-		}
-	}
-
-	btools, err := api.GetTool("biliLive-tools")
+	// 先按实际选中的工具版本匹配 Node，避免缓存或固定版本导致原生模块 ABI 错配。
+	node, err := getBToolsNode(api, btools.GetVersion())
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return err
 	}
-	if !btools.DoesToolExist() {
-		err = btools.Install()
-		if err != nil {
-			currentBToolsStatus.Store(int32(BToolsStatusFailed))
-			return err
+	for _, tool := range []tools.Tool{node, btools} {
+		if !tool.DoesToolExist() {
+			if err = tool.Install(); err != nil {
+				currentBToolsStatus.Store(int32(BToolsStatusFailed))
+				return err
+			}
 		}
 	}
 
 	nodeFolder := filepath.Dir(node.GetToolPath())
 	btoolsFolder := filepath.Dir(btools.GetToolPath())
-	env := []string{
-		"PATH=" + nodeFolder + string(os.PathListSeparator) + os.Getenv("PATH"),
-	}
+	env := buildBToolsEnv(os.Environ(), nodeFolder, runtime.GOOS)
 	nodePath, err := filepath.Abs(node.GetToolPath())
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
@@ -894,193 +930,4 @@ func startScheduler() {
 
 func Get() *tools.API {
 	return tools.Get()
-}
-
-func FixFlvByBililiveRecorder(ctx context.Context, fileName string) (outputFiles []string, err error) {
-	return FixFlvByBililiveRecorderWithPID(ctx, fileName, nil)
-}
-
-// FixFlvByBililiveRecorderWithPID 使用 BililiveRecorder 修复 FLV 文件
-// onPID 可选回调函数，在子进程启动后立即调用，传递子进程 PID
-func FixFlvByBililiveRecorderWithPID(ctx context.Context, fileName string, onPID func(pid int)) (outputFiles []string, err error) {
-	defer func() {
-		if err != nil {
-			blog.GetLogger().WithError(err).Warn("failed to fix flv file by bililive-recorder")
-		}
-	}()
-
-	outputFiles = []string{fileName}
-
-	// 仅处理 .flv 文件，其他类型直接跳过
-	if strings.ToLower(filepath.Ext(fileName)) != ".flv" {
-		return
-	}
-
-	api := tools.Get()
-	if api == nil {
-		err = errors.New("failed to get remotetools API instance")
-		return
-	}
-
-	dotnet, err := api.GetTool("dotnet")
-	if err != nil {
-		return
-	}
-	if !dotnet.DoesToolExist() {
-		err = errors.New("dotnet tool not exist")
-		return
-	}
-
-	bililiveRecorder, err := api.GetTool("bililive-recorder")
-	if err != nil {
-		return
-	}
-	if !bililiveRecorder.DoesToolExist() {
-		return
-	}
-
-	var cmd *exec.Cmd
-	cmd, err = dotnet.CreateExecuteCmd(
-		bililiveRecorder.GetToolPath(),
-		"tool",
-		"fix",
-		fileName,
-		fileName,
-		"--json-indented",
-	)
-	if err != nil {
-		return
-	}
-
-	// 使用 cmd.Start() 非阻塞启动，以便获取 PID
-	stdout, pipeErr := cmd.StdoutPipe()
-	if pipeErr != nil {
-		err = fmt.Errorf("failed to create stdout pipe: %w", pipeErr)
-		return
-	}
-
-	if err = cmd.Start(); err != nil {
-		return
-	}
-
-	// 回调通知调用方子进程 PID
-	if onPID != nil && cmd.Process != nil {
-		onPID(cmd.Process.Pid)
-	}
-
-	// 读取 stdout
-	out, readErr := io.ReadAll(stdout)
-	if readErr != nil {
-		// 仍需等待进程结束
-		cmd.Wait()
-		err = fmt.Errorf("failed to read stdout: %w", readErr)
-		return
-	}
-
-	// 等待进程结束
-	if err = cmd.Wait(); err != nil {
-		return
-	}
-
-	outJson := gjson.ParseBytes(out)
-	if !outJson.Exists() {
-		err = fmt.Errorf("bililive-recorder returned no json: %s", string(out))
-		return
-	}
-	if status := outJson.Get("Status").String(); strings.ToUpper(status) != "OK" {
-		err = fmt.Errorf("bililive-recorder failed: %s", string(out))
-		return
-	}
-
-	// 原始文件尺寸
-	origStat, statErr := os.Stat(fileName)
-	if statErr != nil {
-		err = fmt.Errorf("stat original file failed: %w", statErr)
-		return
-	}
-	origSize := origStat.Size()
-
-	dir := filepath.Dir(fileName)
-	base := strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName))
-	ext := filepath.Ext(fileName)
-
-	// 获取输出文件列表：优先使用 JSON 数组 Data.OutputFiles；没有则按命名规则回退
-	var outFiles []string
-	if of := outJson.Get("Data.OutputFiles"); of.Exists() {
-		for _, v := range of.Array() {
-			p := v.String()
-			if p == "" {
-				continue
-			}
-			if !filepath.IsAbs(p) {
-				p = filepath.Join(dir, p)
-			}
-			outFiles = append(outFiles, p)
-		}
-	} else {
-		cnt := int(outJson.Get("Data.OutputFileCount").Int())
-		for i := 1; i <= cnt; i++ {
-			name := fmt.Sprintf("%s.fix_p%03d%s", base, i, ext)
-			outFiles = append(outFiles, filepath.Join(dir, name))
-		}
-	}
-
-	if len(outFiles) == 0 {
-		err = fmt.Errorf("no output files were generated for %s", fileName)
-		return
-	}
-
-	// 计算输出文件总大小；若有任何不存在，则按失败处理
-	var total int64
-	var missing []string
-	for _, f := range outFiles {
-		st, e := os.Stat(f)
-		if e != nil {
-			if os.IsNotExist(e) {
-				missing = append(missing, f)
-				continue
-			}
-			// 其他错误也视为失败
-			missing = append(missing, f+" ("+e.Error()+")")
-			continue
-		}
-		total += st.Size()
-	}
-
-	if len(missing) > 0 {
-		// 有缺失的分段，清理已生成的分段并报错
-		for _, f := range outFiles {
-			_ = os.Remove(f)
-		}
-		err = fmt.Errorf("some output parts are missing: %v", missing)
-		return
-	}
-
-	// 判定：分段总和 >= 原始大小的 90%
-	if total*10 >= origSize*9 {
-		// 成功：删除原始文件
-		if remErr := os.Remove(fileName); remErr != nil {
-			blog.GetLogger().WithError(remErr).Warnf("failed to remove original file: %s", fileName)
-		}
-		// 重命名输出文件, 去掉中间的 .fix_p 部分
-		// 如果输出文件只有一个，则直接使用原文件名
-		if len(outFiles) == 1 {
-			os.Rename(outFiles[0], fileName)
-		} else {
-			outputFiles = []string{}
-			for _, f := range outFiles {
-				newName := strings.ReplaceAll(f, ".fix_p", "")
-				os.Rename(f, newName)
-				outputFiles = append(outputFiles, newName)
-			}
-		}
-		return
-	}
-
-	// 失败：删除输出分段，并返回错误
-	for _, f := range outFiles {
-		_ = os.Remove(f)
-	}
-	err = fmt.Errorf("sum of fixed parts (%d) < 90%% of original (%d)", total, origSize)
-	return
 }

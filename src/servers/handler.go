@@ -30,9 +30,11 @@ import (
 	"github.com/bililive-go/bililive-go/src/instance"
 	"github.com/bililive-go/bililive-go/src/listeners"
 	"github.com/bililive-go/bililive-go/src/live"
+	dy "github.com/bililive-go/bililive-go/src/live/douyu"
 	soop "github.com/bililive-go/bililive-go/src/live/sooplive"
 	"github.com/bililive-go/bililive-go/src/livestate"
 	applog "github.com/bililive-go/bililive-go/src/log"
+	"github.com/bililive-go/bililive-go/src/notify/gotify"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/memstats"
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
@@ -40,62 +42,109 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/sidecar"
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
 	"github.com/bililive-go/bililive-go/src/recorders"
+	dmdouyin "github.com/bililive-go/bililive-go/src/recorders/danmaku/douyin"
 	"github.com/bililive-go/bililive-go/src/tools"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
-// FIXME: remove this
-func parseInfo(ctx context.Context, l live.Live) *live.Info {
-	inst := instance.GetInstance(ctx)
+var validatePreviewOutputFilePath = utils.ValidateOutputFilePath
 
-	// 尝试从缓存获取信息
-	obj, err := inst.Cache.Get(l)
+type recordingErrorProvider interface {
+	RecordingError() string
+}
 
+// buildBaseLiveInfo 构建直播间的基础展示信息（只读访问缓存，始终返回新副本以避免并发脏写共享对象）。
+// 当缓存未命中或处于初始化中且缺少名称时，会尝试从底层 InitializingLive 读取数据库历史缓存。
+func buildBaseLiveInfo(inst *instance.Instance, l live.Live) *live.Info {
 	var info *live.Info
-	if err != nil || obj == nil {
-		// 缓存中没有信息，可能是 InitializingLive 还未初始化
-		// 创建一个基础信息
+	if inst != nil && inst.Cache != nil {
+		if cached, err := inst.Cache.Get(l); err == nil && cached != nil {
+			copied := *cached
+			info = &copied
+		}
+	}
+
+	if info == nil {
+		// 缓存中没有信息，可能是 InitializingLive 还未完成首次刷新
 		info = &live.Info{
 			Live:         l,
-			HostName:     "初始化中...",
-			RoomName:     l.GetRawUrl(),
 			Status:       false,
 			Initializing: true,
 		}
-	} else {
-		info = obj.(*live.Info)
+	} else if info.Live == nil {
+		info.Live = l
 	}
+
+	rawURL := l.GetRawUrl()
+	if info.Initializing && (info.HostName == "" || info.RoomName == "" || info.RoomName == rawURL) {
+		// 尝试从 InitializingLive 获取数据库缓存的历史名称
+		target := l
+		if wrapped, ok := l.(*live.WrappedLive); ok {
+			target = wrapped.Live
+		}
+		if setter, ok := target.(live.CachedInfoSetter); ok {
+			h, r := setter.GetCachedInfo()
+			if info.HostName == "" && h != "" {
+				info.HostName = h
+			}
+			if (info.RoomName == "" || info.RoomName == rawURL) && r != "" {
+				info.RoomName = r
+			}
+		}
+	}
+
+	if info.HostName == "" {
+		if info.Initializing {
+			info.HostName = "初始化中..."
+		} else {
+			info.HostName = "获取失败"
+		}
+	}
+	if info.RoomName == "" {
+		info.RoomName = rawURL
+	}
+
+	return info
+}
+
+// FIXME: remove this
+func parseInfo(ctx context.Context, l live.Live) *live.Info {
+	inst := instance.GetInstance(ctx)
+	info := buildBaseLiveInfo(inst, l)
 
 	info.Listening = inst.ListenerManager.(listeners.Manager).HasListener(ctx, l.GetLiveId())
 	// 区分"有 recorder"和"真正在录制"
 	// HasRecorder=true 但输出文件没有数据时，说明在重试（获取流 URL、连接失败等）
 	// 前端应显示"录制准备中"而非"录制中"，避免用户误以为正在正常录制
 	//
-	// 注意：info 是从缓存获取的共享对象，必须先重置两个互斥字段，
-	// 否则前一次调用的残留值会导致 recording=true + recording_preparing=true 同时返回
+	// 每次从当前 Recorder 状态重新计算这些临时 API 字段。
 	info.Recording = false
 	info.RecordingPreparing = false
+	info.RecordingError = ""
 	recorderMgr := inst.RecorderManager.(recorders.Manager)
 	if recorderMgr.HasRecorder(ctx, l.GetLiveId()) {
-		if recorder, err := recorderMgr.GetRecorder(ctx, l.GetLiveId()); err == nil && recorder.IsRecording() {
-			info.Recording = true
+		if recorder, err := recorderMgr.GetRecorder(ctx, l.GetLiveId()); err == nil {
+			if recorder.IsRecording() {
+				info.Recording = true
+			} else {
+				info.RecordingPreparing = true
+			}
+			if provider, ok := recorder.(recordingErrorProvider); ok {
+				info.RecordingError = provider.RecordingError()
+			}
 		} else {
 			// 有 recorder 但尚未真正开始录制（例如流 URL 404 导致不断重试）
 			info.RecordingPreparing = true
 		}
 	}
-	if info.HostName == "" {
-		info.HostName = "获取失败"
-	}
-	if info.RoomName == "" {
-		info.RoomName = l.GetRawUrl()
-	}
 
 	// 设置 NotifyOnly 状态
 	info.NotifyOnly = false
+	info.Pinned = false
 	if cfg := configs.GetCurrentConfig(); cfg != nil {
 		if room, err := cfg.GetLiveRoomByUrl(l.GetRawUrl()); err == nil {
 			info.NotifyOnly = room.NotifyOnly
+			info.Pinned = room.Pinned
 		}
 	}
 
@@ -121,11 +170,12 @@ func extractStreamAttributeCombinations(streams []*live.AvailableStreamInfo) []m
 
 func getAllLives(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
-	lives := liveSlice(make([]*live.Info, 0, 4))
-	inst.Lives.Range(func(_ types.LiveID, v live.Live) bool {
+	snapshot := inst.Lives.Snapshot()
+	lives := liveSlice(make([]*live.Info, 0, len(snapshot)))
+	// parseInfo 会获取监听器、录制器锁，必须在释放 LiveMap 锁后调用，避免与初始化交接死锁。
+	for _, v := range snapshot {
 		lives = append(lives, parseInfo(r.Context(), v))
-		return true
-	})
+	}
 	sort.Sort(lives)
 	writeJSON(writer, lives)
 }
@@ -162,6 +212,22 @@ func getLive(writer http.ResponseWriter, r *http.Request) {
 	// 获取平台key
 	platformKey := configs.GetPlatformKeyFromUrl(liveObj.GetRawUrl())
 
+	// 普通详情轮询只读缓存。仅用户主动刷新时查询一次抖音，兼顾只监控、不录制的房间。
+	if platformKey == configs.PlatformKeyDouyin && info.Status && r.URL.Query().Get("refresh_streams") == "1" {
+		streams, err := liveObj.GetStreamInfos()
+		if err != nil || len(streams) == 0 {
+			writeJsonWithStatusCode(writer, http.StatusBadGateway, commonResp{
+				ErrNo: http.StatusBadGateway, ErrMsg: "未能获取抖音直播流，请稍后重试",
+			})
+			return
+		}
+		info.AvailableStreams = recorders.DescribeStreams(streams)
+		info.AvailableStreamsUpdatedAt = time.Now().Unix()
+		if wrapped, ok := liveObj.(*live.WrappedLive); ok {
+			_ = wrapped.UpdateCachedAvailableStreams(info.AvailableStreams, info.AvailableStreamsUpdatedAt)
+		}
+	}
+
 	// 解析最终生效的配置
 	resolvedConfig := cfg.ResolveConfigForRoom(room, platformKey)
 
@@ -186,7 +252,13 @@ func getLive(writer http.ResponseWriter, r *http.Request) {
 	}
 
 	// 获取平台等待状态信息
-	waitInfo := ratelimit.GetGlobalRateLimiter().GetPlatformWaitInfo(platformKey)
+	platformRateLimiter := ratelimit.GetGlobalRateLimiter()
+	platformRateLimitEnabled := platformRateLimiter.Enabled()
+	waitInfo := platformRateLimiter.GetPlatformWaitInfo(platformKey)
+	platformRateLimit := 0
+	if platformRateLimitEnabled {
+		platformRateLimit = cfg.GetPlatformMinAccessInterval(platformKey)
+	}
 
 	// 获取调度器状态信息
 	var schedulerStatus *live.SchedulerStatus
@@ -251,10 +323,12 @@ func getLive(writer http.ResponseWriter, r *http.Request) {
 		"audio_only":            room.AudioOnly,
 
 		// 平台访问限制
-		"platform_rate_limit": cfg.GetPlatformMinAccessInterval(platformKey),
+		"platform_rate_limit":         platformRateLimit,
+		"platform_rate_limit_enabled": platformRateLimitEnabled,
 
 		// 平台等待状态
 		"rate_limit_info": map[string]interface{}{
+			"enabled":             platformRateLimitEnabled,
 			"waited_seconds":      waitInfo.WaitedSeconds,
 			"next_request_in_sec": waitInfo.NextRequestInSec,
 			"min_interval_sec":    waitInfo.MinIntervalSec,
@@ -415,6 +489,20 @@ func getLiveLogs(writer http.ResponseWriter, r *http.Request) {
 	writeJSON(writer, logResponse)
 }
 
+// forceRefreshErrorResponse 根据强制刷新失败的错误类型返回合适的 HTTP 状态码和面向用户的错误信息。
+func forceRefreshErrorResponse(err error) (int, string) {
+	if errors.Is(err, live.ErrPlatformToolsNotReady) {
+		return http.StatusServiceUnavailable, err.Error()
+	}
+	return http.StatusInternalServerError, fmt.Sprintf("force refresh failed: %s", err.Error())
+}
+
+// forceRefreshLiveInfo 是 live.ForceRefreshInfo 的转调：parseLiveAction 里的局部变量 live
+// 遮蔽了包名，无法在那里直接调用包函数。
+func forceRefreshLiveInfo(l live.Live) (*live.Info, error) {
+	return live.ForceRefreshInfo(l)
+}
+
 func parseLiveAction(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
 	vars := mux.Vars(r)
@@ -470,20 +558,23 @@ func parseLiveAction(writer http.ResponseWriter, r *http.Request) {
 	case "forceRefresh":
 		// 强制刷新：忽略平台访问频率限制，立即获取最新信息
 		platformKey := configs.GetPlatformKeyFromUrl(live.GetRawUrl())
-		ratelimit.GetGlobalRateLimiter().ForceAccess(platformKey)
+		platformRateLimiter := ratelimit.GetGlobalRateLimiter()
+		platformRateLimiter.ForceAccess(platformKey)
 
-		// 手动调用 GetInfo 获取最新信息
-		info, err := live.GetInfo()
+		// 手动获取最新信息，并让平台实现绕过主播名等低频信息的缓存
+		info, err := forceRefreshLiveInfo(live)
 		if err != nil {
-			resp.ErrNo = http.StatusInternalServerError
-			resp.ErrMsg = fmt.Sprintf("force refresh failed: %s", err.Error())
-			writeJsonWithStatusCode(writer, http.StatusInternalServerError, resp)
+			statusCode, errMsg := forceRefreshErrorResponse(err)
+			resp.ErrNo = statusCode
+			resp.ErrMsg = errMsg
+			writeJsonWithStatusCode(writer, statusCode, resp)
 			return
 		}
 
 		// 广播频率限制更新事件，通知前端更新倒计时
-		waitInfo := ratelimit.GetGlobalRateLimiter().GetPlatformWaitInfo(platformKey)
+		waitInfo := platformRateLimiter.GetPlatformWaitInfo(platformKey)
 		GetSSEHub().BroadcastRateLimitUpdate(live.GetLiveId(), map[string]interface{}{
+			"enabled":             platformRateLimiter.Enabled(),
 			"waited_seconds":      waitInfo.WaitedSeconds,
 			"next_request_in_sec": waitInfo.NextRequestInSec,
 			"min_interval_sec":    waitInfo.MinIntervalSec,
@@ -707,13 +798,54 @@ func addLives(writer http.ResponseWriter, r *http.Request) {
 	writeJSON(writer, info)
 }
 
+// buildLiveForAdd 允许并发回归测试把耗时初始化精确停在配置更新窗口。
+var buildLiveForAdd = live.New
+
 func addLiveImpl(ctx context.Context, urlStr string, isListen bool, notifyOnly bool, persist bool) (info *live.Info, err error) {
 	if !strings.HasPrefix(urlStr, "http://") && !strings.HasPrefix(urlStr, "https://") {
 		urlStr = "https://" + urlStr
 	}
+	// 统一别名域名（如手机分享出来的 m.douyu.com），使其与 cookies/平台配置的 host key 对齐
+	urlStr = configs.NormalizeLiveRoomUrl(urlStr)
 	u, err := url.Parse(urlStr)
 	if err != nil {
 		return nil, errors.New("can't parse url: " + urlStr)
+	}
+	// 抖音手机版分享短链入库前转为主播账号级稳定长链：短链 302 固化的房间号是分享那一刻的场次快照，
+	// 主播重新开播后即失效；转成 live.douyin.com/<web_rid> 后视频/弹幕/cookie 全链路与手工长链完全一致。
+	// 转换失败不阻断添加（保留原短链，弹幕侧还有运行时逐跳解析兜底）。
+	if u.Host == "v.douyin.com" {
+		if segs := strings.Split(strings.Trim(u.Path, "/"), "/"); len(segs) > 0 && segs[0] != "" {
+			if longURL, rerr := dmdouyin.ResolveShareLongURL(ctx, segs[0]); rerr == nil {
+				applog.GetLogger().Infof("抖音分享短链已转换为长链: %s -> %s", urlStr, longURL)
+				// 当前配置里若已按原短链入库（配置编辑器粘贴、或存量短链房间重新添加），原位迁移该条目 URL，
+				// 避免"短链条目 + 新增长链条目"双份入库导致重启后同主播重复录制
+				shortURL := urlStr
+				if _, gerr := configs.GetCurrentConfig().GetLiveRoomByUrl(shortURL); gerr == nil {
+					migrate := func(c *configs.Config) error {
+						if r, err := c.GetLiveRoomByUrl(shortURL); err == nil {
+							r.Url = longURL
+						}
+						return nil
+					}
+					var merr error
+					if persist {
+						_, merr = configs.UpdateWithRetry(migrate, 3, 10*time.Millisecond)
+					} else {
+						_, merr = configs.UpdateWithRetryTransient(migrate, 3, 10*time.Millisecond)
+					}
+					if merr != nil {
+						applog.GetLogger().Warnf("抖音短链房间迁移为长链失败: %v", merr)
+					}
+				}
+				urlStr = longURL
+				if u, err = url.Parse(urlStr); err != nil {
+					return nil, errors.New("can't parse url: " + urlStr)
+				}
+			} else {
+				applog.GetLogger().Warnf("抖音分享短链转长链失败，保留原链接: %v", rerr)
+			}
+		}
 	}
 	inst := instance.GetInstance(ctx)
 	needAppend := false
@@ -726,38 +858,68 @@ func addLiveImpl(ctx context.Context, urlStr string, isListen bool, notifyOnly b
 		}
 		needAppend = true
 	}
-	newLive, err := live.New(ctx, liveRoom, inst.Cache)
+	initialListening := liveRoom.IsListening
+	newLive, err := buildLiveForAdd(ctx, liveRoom, inst.Cache)
 	if err != nil {
 		return nil, err
 	}
-	if !inst.Lives.SetIfAbsent(newLive.GetLiveId(), newLive) {
-		return nil, errors.New("直播间已存在")
-	}
-	// 记录 LiveId 到全局配置（并发安全）
-	configs.SetLiveRoomId(u.String(), newLive.GetLiveId())
-	// 先将房间写入配置，再启动 Listener，确保 sendLiveNotification 能读到 NotifyOnly 等字段
-	if needAppend {
-		if liveRoom == nil {
-			return nil, errors.New("liveRoom is nil, cannot append to LiveRooms")
+	// Live 初始化包含平台网络请求，期间同 URL 的 PATCH 可能已经提交了新选项，但因
+	// 对象尚未注册而无法热应用。重读最新配置、应用选项、注册和启动监听必须与该房间
+	// 的 PATCH 共用同一把锁：PATCH 先完成时这里补应用，PATCH 后到时则等待注册完成。
+	err = func() error {
+		unlock := lockRoomLiveOptions(liveRoom, u.String())
+		defer unlock()
+
+		currentRoom, ok := latestRoomForLiveOptions(liveRoom, u.String())
+		if !ok {
+			currentRoom = *liveRoom
 		}
-		if persist {
-			if _, err := configs.AppendLiveRoom(*liveRoom); err != nil {
-				return nil, err
+		if updateErr := newLive.UpdateLiveOptionsbyConfig(ctx, &currentRoom); updateErr != nil {
+			return updateErr
+		}
+		if currentRoom.IsListening != initialListening {
+			isListen = currentRoom.IsListening
+		}
+
+		if !inst.Lives.SetIfAbsent(newLive.GetLiveId(), newLive) {
+			return errors.New("直播间已存在")
+		}
+		// 先将房间写入配置，再启动 Listener，确保 sendLiveNotification 能读到 NotifyOnly 等字段
+		if needAppend {
+			if liveRoom == nil {
+				return errors.New("liveRoom is nil, cannot append to LiveRooms")
 			}
-		} else {
-			if _, err := configs.AppendLiveRoomTransient(*liveRoom); err != nil {
-				return nil, err
+			if persist {
+				if _, appendErr := configs.AppendLiveRoom(*liveRoom); appendErr != nil {
+					inst.Lives.Delete(newLive.GetLiveId())
+					return appendErr
+				}
+			} else {
+				if _, appendErr := configs.AppendLiveRoomTransient(*liveRoom); appendErr != nil {
+					inst.Lives.Delete(newLive.GetLiveId())
+					return appendErr
+				}
 			}
 		}
-		// live.New 内部的首次 GetInfo 早于 AppendLiveRoom，那时房间还不在配置里，
-		// 别名回填会被跳过；这里补一次，同时覆盖 listen=false 永不轮询的房间。
-		if hostName := confirmedHostName(newLive); hostName != "" {
-			live.ReconcileNickName(newLive, hostName)
+		configs.SetLiveRoomId(u.String(), newLive.GetLiveId())
+		if isListen {
+			inst.ListenerManager.(listeners.Manager).AddListener(ctx, newLive)
 		}
+		return nil
+	}()
+	if err != nil {
+		if registered, ok := inst.Lives.Get(newLive.GetLiveId()); !ok || registered != newLive {
+			newLive.Close()
+			live.EvictLiveCache(inst.Cache, newLive)
+		}
+		return nil, err
 	}
-	if isListen {
-		inst.ListenerManager.(listeners.Manager).AddListener(ctx, newLive)
+	// live.New 内部的首次 GetInfo 早于 AppendLiveRoom，那时房间还不在配置里，
+	// 别名回填会被跳过；这里补一次，同时覆盖 listen=false 永不轮询的房间。
+	if hostName := confirmedHostName(newLive); hostName != "" {
+		live.ReconcileNickName(newLive, hostName)
 	}
+
 	info = parseInfo(ctx, newLive)
 	// 广播直播间列表变更事件
 	GetSSEHub().BroadcastListChange(newLive.GetLiveId(), "room_added", map[string]interface{}{
@@ -872,6 +1034,7 @@ func batchAddLives(writer http.ResponseWriter, r *http.Request) {
 			if !strings.HasPrefix(checkURL, "http://") && !strings.HasPrefix(checkURL, "https://") {
 				checkURL = "https://" + checkURL
 			}
+			checkURL = configs.NormalizeLiveRoomUrl(checkURL)
 			if u, err := url.Parse(checkURL); err == nil {
 				if _, err := configs.GetCurrentConfig().GetLiveRoomByUrl(u.String()); err == nil {
 					event := batchProgressEvent{
@@ -947,18 +1110,116 @@ func removeLive(writer http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func removeLiveImpl(ctx context.Context, live live.Live) error {
+func removeListenerOwnedByTarget(ctx context.Context, lm listeners.Manager, liveID types.LiveID, targetLive live.Live) error {
+	var err error
+	if conditional, ok := lm.(listeners.ConditionalRemover); ok {
+		err = conditional.RemoveListenerIfMatch(ctx, liveID, func(owner live.Live) bool {
+			return owner == nil || live.IsHandedOffFrom(owner, targetLive)
+		})
+	} else {
+		err = lm.RemoveListener(ctx, liveID)
+	}
+	if errors.Is(err, listeners.ErrListenerNotExist) {
+		return nil
+	}
+	return err
+}
+
+func removeLiveImpl(ctx context.Context, targetLive live.Live) error {
 	inst := instance.GetInstance(ctx)
-	liveId := live.GetLiveId()
+	liveId := targetLive.GetLiveId()
+	rawURL := targetLive.GetRawUrl()
 	lm := inst.ListenerManager.(listeners.Manager)
-	if lm.HasListener(ctx, liveId) {
-		if err := lm.RemoveListener(ctx, liveId); err != nil {
-			return err
+
+	// 与同 URL/同 ID 的添加及配置热更新共用同一房间锁，防止删除操作与并发重新添加交错
+	// 导致新添加的房间被旧删除请求误删。
+	unlock := lockRoomLiveOptions(&configs.LiveRoom{LiveId: liveId, Url: rawURL}, rawURL)
+	defer unlock()
+
+	// 仅删除本次 targetLive 本身，或其正在初始化交接中生成的 WrappedLive，
+	// 绝不无条件按 URL 删除并发重新添加的全新 Live 实例。
+	removedLives := inst.Lives.DeleteIfMatches(func(_ types.LiveID, candidate live.Live) bool {
+		return live.IsHandedOffFrom(candidate, targetLive)
+	})
+	// 无论后续移除 listener / recorder / 配置是否返回错误，始终释放已摘除的 Live 与缓存，
+	// 避免提前返回造成调度器 goroutine 或缓存泄漏（WrappedLive.Close 已由 sync.Once 保证并发幂等）。
+	defer func() {
+		live.EvictLiveCache(inst.Cache, targetLive)
+		targetLive.Close()
+		for _, removedLive := range removedLives {
+			if removedLive != nil && removedLive != targetLive {
+				live.EvictLiveCache(inst.Cache, removedLive)
+				removedLive.Close()
+			}
+		}
+	}()
+
+	// 若 LiveMap 中已不存在匹配 targetLive 血缘的对象，说明该对象已被并发删除。
+	// 若同 URL 已存在重新添加的新房间，绝不能按 rawURL 删除新房间配置或新房间的 listener/recorder。
+	if len(removedLives) == 0 {
+		hasNewRoomForURL := false
+		inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
+			if candidate != nil && candidate.GetRawUrl() == rawURL {
+				hasNewRoomForURL = true
+				return false
+			}
+			return true
+		})
+		if hasNewRoomForURL {
+			return fmt.Errorf("live id: %s can not find", liveId)
+		}
+		_, removeCfgErr := configs.RemoveLiveRoomByUrl(rawURL)
+		var cleanupErr error
+		if err := removeListenerOwnedByTarget(ctx, lm, liveId, targetLive); err != nil {
+			cleanupErr = err
+		}
+		if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok {
+			if err := recorderMgr.RemoveRecorder(ctx, liveId); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) && cleanupErr == nil {
+				cleanupErr = err
+			}
+		}
+		if removeCfgErr != nil {
+			return removeCfgErr
+		}
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		GetSSEHub().BroadcastListChange(liveId, "room_removed", map[string]interface{}{
+			"live_id": string(liveId),
+		})
+		return nil
+	}
+
+	// 先删除配置，使并发迟到的初始化回调在二次校验配置时能立即感知删除；
+	// 即使配置已被上层（如 putRawConfig）提前删除，仍继续完成全部运行态清理后再返回错误。
+	_, removeCfgErr := configs.RemoveLiveRoomByUrl(rawURL)
+
+	liveIDs := map[types.LiveID]struct{}{liveId: {}}
+	for _, removedLive := range removedLives {
+		if removedLive != nil {
+			liveIDs[removedLive.GetLiveId()] = struct{}{}
 		}
 	}
-	inst.Lives.Delete(liveId)
-	if _, err := configs.RemoveLiveRoomByUrl(live.GetRawUrl()); err != nil {
-		return err
+
+	var firstCleanupErr error
+	for id := range liveIDs {
+		// 直接尝试条件移除 listener 并忽略 ErrListenerNotExist，消除 HasListener -> RemoveListener 的 TOCTOU 竞态。
+		if err := removeListenerOwnedByTarget(ctx, lm, id, targetLive); err != nil && firstCleanupErr == nil {
+			firstCleanupErr = err
+		}
+		// ListenStop 默认异步派发，而且同 ID 的房间可能已经以“不监听”状态重新添加。
+		// 无论当前是否有 listener，删除房间都同步兜底回收相关 ID 的 recorder；并发的 ListenStop 先一步回收时忽略不存在错误。
+		if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok {
+			if err := recorderMgr.RemoveRecorder(ctx, id); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) && firstCleanupErr == nil {
+				firstCleanupErr = err
+			}
+		}
+	}
+	if removeCfgErr != nil {
+		return removeCfgErr
+	}
+	if firstCleanupErr != nil {
+		return firstCleanupErr
 	}
 	// 广播直播间列表变更事件
 	GetSSEHub().BroadcastListChange(liveId, "room_removed", map[string]interface{}{
@@ -972,6 +1233,8 @@ func getConfig(writer http.ResponseWriter, r *http.Request) {
 }
 
 func putConfig(writer http.ResponseWriter, r *http.Request) {
+	// 直接序列化当前快照即可；索引缓存不参与序列化，且共享快照不可变，
+	// 不能在此调用 RefreshLiveRoomIndexCache 写它的 map。
 	config := configs.GetCurrentConfig()
 	if config.File == "" {
 		writeJsonWithStatusCode(writer, http.StatusOK, commonResp{
@@ -994,7 +1257,29 @@ func putConfig(writer http.ResponseWriter, r *http.Request) {
 }
 
 func getRawConfig(writer http.ResponseWriter, r *http.Request) {
-	b, err := yaml.Marshal(configs.GetCurrentConfig())
+	// 掩码斗鱼长期凭证后再输出：/api/config 已经用 json:"-" 把 LTP0 挡在 JSON 之外，
+	// 若这里原样吐出 YAML，"设置明文"页就等于把数月有效的票据连同一堆 cookie 一起交给浏览器
+	// （默认 rpc.bind 是 :8080 且接口无鉴权）。用户显式重新扫码才会更换该票据。
+	cfg := configs.CloneConfigShallow(configs.GetCurrentConfig())
+	if cfg == nil {
+		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
+			ErrNo:  http.StatusInternalServerError,
+			ErrMsg: "配置尚未加载",
+		})
+		return
+	}
+	if cfg.DouyuAuth.LTP0 != "" {
+		cfg.DouyuAuth.LTP0 = douyuSecretMask
+	}
+	if cfg.DouyuAuth.DyDid != "" {
+		cfg.DouyuAuth.DyDid = douyuSecretMask
+	}
+	// Soop 账号密码同理：明文页是整份 YAML 的展示与回写入口，原文输出等于把密码交给浏览器。
+	// 用与调试转储同一个占位符，写回侧（applyRawConfigDoc）据此识别"这一项没被用户改过"。
+	if cfg.SoopLiveAuth.Password != "" {
+		cfg.SoopLiveAuth.Password = configs.LogSecretMask
+	}
+	b, err := yaml.Marshal(cfg)
 	if err != nil {
 		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
 			ErrNo:  http.StatusBadRequest,
@@ -1005,6 +1290,16 @@ func getRawConfig(writer http.ResponseWriter, r *http.Request) {
 	writeJSON(writer, map[string]string{
 		"config": string(b),
 	})
+}
+
+// rawConfigTopKeys 取"设置明文"YAML 的顶层键集合，仅用于区分"这一节没提交"与"提交了但为空"。
+// 解析失败返回 nil，此时按"未提交"处理（宁可沿用原凭证，也不静默清掉不可再生的长期票据）。
+func rawConfigTopKeys(yamlText string) map[string]any {
+	var top map[string]any
+	if err := yaml.Unmarshal([]byte(yamlText), &top); err != nil {
+		return nil
+	}
+	return top
 }
 
 func putRawConfig(writer http.ResponseWriter, r *http.Request) {
@@ -1019,8 +1314,22 @@ func putRawConfig(writer http.ResponseWriter, r *http.Request) {
 	}
 	ctx := inst.Ctx
 	var jsonBody map[string]any
-	json.Unmarshal(b, &jsonBody)
-	newConfig, err := configs.NewConfigWithBytes([]byte(jsonBody["config"].(string)))
+	if err := json.Unmarshal(b, &jsonBody); err != nil {
+		writeJsonWithStatusCode(writer, http.StatusBadRequest, commonResp{
+			ErrNo:  http.StatusBadRequest,
+			ErrMsg: "请求体不是合法 JSON: " + err.Error(),
+		})
+		return
+	}
+	rawYaml, ok := jsonBody["config"].(string)
+	if !ok {
+		writeJsonWithStatusCode(writer, http.StatusBadRequest, commonResp{
+			ErrNo:  http.StatusBadRequest,
+			ErrMsg: `缺少字符串字段 "config"`,
+		})
+		return
+	}
+	newConfig, err := configs.NewConfigWithBytes([]byte(rawYaml))
 	if err != nil {
 		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
 			ErrNo:  http.StatusInternalServerError,
@@ -1028,33 +1337,187 @@ func putRawConfig(writer http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	oldConfig := configs.GetCurrentConfig()
-	// 继承原配置的文件路径
-	newConfig.File = oldConfig.File
-	// 预先将旧配置中的 LiveId 迁移到新配置（相同 URL）
-	oldMap := make(map[string]configs.LiveRoom, len(oldConfig.LiveRooms))
-	for _, room := range oldConfig.LiveRooms {
-		oldMap[room.Url] = room
+	// snapshot 是本次保存的基准（用户打开明文页时所见的配置），只用来判断"这一处用户改没改"。
+	// 真正与提交结果比较的是 prevConfig（提交时刻的配置），见下面的三方合并说明。
+	snapshot := configs.GetCurrentConfig()
+	if snapshot == nil {
+		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
+			ErrNo:  http.StatusInternalServerError,
+			ErrMsg: "配置尚未加载",
+		})
+		return
 	}
-	for i := range newConfig.LiveRooms {
-		if rOld, ok := oldMap[newConfig.LiveRooms[i].Url]; ok {
-			newConfig.LiveRooms[i].LiveId = rOld.LiveId
-		}
+	topKeys := rawConfigTopKeys(rawYaml)
+	_, authSectionEdited := topKeys["douyu_auth"]
+	_, soopAuthSectionEdited := topKeys["sooplive_auth"]
+	_, cookiesSectionEdited := topKeys["cookies"]
+	// 整体替换必须走带锁的提交路径：SetCurrentConfig 是裸写全局指针，绕开 updateMu 会把与本次
+	// 编辑同期完成的其它更新（保存 cookie、斗鱼自动续期）从内存里覆盖掉；锁外再 Marshal 更是
+	// 直接用这份基于旧快照的配置盖掉别人刚落盘的内容。
+	//
+	// 但只把提交挪进锁里还不够：UpdateWithRetry 每次重试都会把"最新配置的克隆"传进 mutator，
+	// 若 mutator 依旧 *c = *基于入口快照算好的文档，重试就毫无意义（伪重试）——解析这几十毫秒里
+	// 完成的并发写入会被静默覆盖回旧值，且随本次提交一起落盘，内存与磁盘同时倒带。
+	// 实测：4000 条 cookies 的明文提交耗时约 60ms，窗口内的斗鱼续期结果 100% 被抹掉。
+	// 因此所有继承/作废判定都必须以提交时刻的最新配置为基准在闭包内重算一遍（三方合并）。
+	var prevConfig *configs.Config
+	committed, err := configs.UpdateWithRetry(func(c *configs.Config) error {
+		// c 是最新配置的私有克隆：先另存一份提交前状态，供运行态房间差异比对使用
+		prevConfig = configs.CloneConfigShallow(c)
+		prevConfig.RefreshLiveRoomIndexCache()
+		applyRawConfigDoc(c, snapshot, newConfig, authSectionEdited, soopAuthSectionEdited, cookiesSectionEdited)
+		return nil
+	}, 3, 10*time.Millisecond)
+	if err != nil {
+		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
+			ErrNo:  http.StatusInternalServerError,
+			ErrMsg: err.Error(),
+		})
+		return
 	}
-	// 先设置为当前全局配置，再驱动运行态差异变更
-	configs.SetCurrentConfig(newConfig)
-	if err := applyLiveRoomsByConfig(ctx, oldConfig, newConfig); err != nil {
+	// 先落配置再驱动运行态差异：新增房间在初始化时会按全局配置取登录 cookie，
+	// 若此时配置还是旧的，新加的房间就以匿名态建连。
+	if err := applyLiveRoomsByConfig(ctx, prevConfig, committed); err != nil {
 		writeJSON(writer, map[string]any{
 			"error": err.Error(),
 		})
 		return
 	}
-	if err := newConfig.Marshal(); err != nil {
-		applog.GetLogger().Error("failed to save config: " + err.Error())
-	}
 	writeJSON(writer, commonResp{
 		Data: "OK",
 	})
+}
+
+// applyRawConfigDoc 把"设置明文"页提交的文档落到提交时刻的最新配置上（结果就地写回 latest）。
+// snapshot 是用户打开该页时的配置，仅用于判断"这一处用户到底改没改"。
+// 三方规则：文档相对快照未改动的内容一律取 latest（保住解析 YAML 这几十毫秒里完成的并发写入），
+// 改动过的取文档值（以用户这次编辑为准）。latest 由 UpdateWithRetry 在锁内传入，是本函数的唯一写入目标。
+func applyRawConfigDoc(latest, snapshot, doc *configs.Config, authSectionEdited, soopAuthSectionEdited, cookiesSectionEdited bool) {
+	// 每次重试都从原始文档重新算：mutator 可能被调用多次，不能污染 doc
+	merged := configs.CloneConfigShallow(doc)
+
+	// 明文页提交的是"整份配置"，但"文档里根本没写这一节"与"写了但留空"含义不同：前者极可能是旧前端
+	// 缓存或局部提交的客户端（它不认识斗鱼登录字段），后者才是用户显式清空。不区分的话，一次普通保存
+	// 就把不可再生的长期凭证连同续期日程静默抹掉，表现为自动续期永久失效且没有任何提示（只能重新扫码）。
+	// 实测：把 GET /raw-config 的响应体原样提交回去（YAML 里两节都缺）即可复现。
+	//
+	// 掩码是服务端自己写进文档的，不能算用户改动，所以判"改没改"要先把掩码换回快照里的原值再比。
+	docAuth := doc.DouyuAuth
+	if docAuth.LTP0 == douyuSecretMask {
+		docAuth.LTP0 = snapshot.DouyuAuth.LTP0
+	}
+	if docAuth.DyDid == douyuSecretMask {
+		docAuth.DyDid = snapshot.DouyuAuth.DyDid
+	}
+	if !authSectionEdited || docAuth == snapshot.DouyuAuth {
+		// 整节没提交、或整节照抄没改（只想改别的东西时最常见）：续期日程、失效标记这些机器字段以最新值为准，
+		// 否则一次普通保存就会把 keeper 刚写进去的 NextRefreshAt/NeedRescan/LastRenewSuccessAt 倒回入口快照。
+		merged.DouyuAuth = latest.DouyuAuth
+	} else {
+		// 用户确实编辑了这一段：文档里的掩码仍要还原成最新票据，否则"打开明文页点一次保存"
+		// 就会把掩码字符串本身当成票据存下来。真正要清除时留空 ltp0 即可。
+		if merged.DouyuAuth.LTP0 == douyuSecretMask {
+			merged.DouyuAuth.LTP0 = latest.DouyuAuth.LTP0
+		}
+		if merged.DouyuAuth.DyDid == douyuSecretMask {
+			merged.DouyuAuth.DyDid = latest.DouyuAuth.DyDid
+		}
+	}
+
+	// Soop 密码同理：明文页输出的是占位符，直接提交会把这串字符当成新密码存下来，
+	// 之后自动登录拿它去换 cookie 必然失败，且面板只显示"已保存凭证"看不出异常。
+	docSoop := doc.SoopLiveAuth
+	if docSoop.Password == configs.LogSecretMask {
+		docSoop.Password = snapshot.SoopLiveAuth.Password
+	}
+	if !soopAuthSectionEdited || docSoop == snapshot.SoopLiveAuth {
+		// 整节没提交，或整节照抄没改：以提交时刻的最新值为准（这期间后台可能刚保存过新凭证）。
+		merged.SoopLiveAuth = latest.SoopLiveAuth
+	} else if merged.SoopLiveAuth.Password == configs.LogSecretMask {
+		// 用户改了这一段里的别的东西（例如只改用户名）：密码位仍还原成最新原文。
+		// 真要清除时把 password 留空提交即可。
+		merged.SoopLiveAuth.Password = latest.SoopLiveAuth.Password
+	}
+
+	// cookies 同理做逐主机三方合并：用户在编辑器里没动过的那条，若已被后台续期改写，取最新值。
+	// 整节缺失视为"这一节没提交"（局部客户端不认识它），不是"把所有登录 cookie 清空"。
+	if !cookiesSectionEdited {
+		merged.Cookies = cloneStrMap(latest.Cookies)
+	} else {
+		merged.Cookies = mergeCookies(snapshot.Cookies, doc.Cookies, latest.Cookies)
+	}
+
+	// OpenList 令牌由出封面阶段在每次轮换后自动回写，文档里带的还是打开页面那一刻的旧值：
+	// 用户没改过这一项就取最新值，否则一次保存把新令牌倒回去，下次上传得重新登录。
+	if doc.OpenList.Token == snapshot.OpenList.Token {
+		merged.OpenList.Token = latest.OpenList.Token
+	}
+
+	// 继承原配置的文件路径
+	merged.File = latest.File
+	// 预先将旧配置中的 LiveId 迁移到新配置（相同 URL）
+	oldMap := make(map[string]configs.LiveRoom, len(latest.LiveRooms))
+	for _, room := range latest.LiveRooms {
+		oldMap[room.Url] = room
+	}
+	for i := range merged.LiveRooms {
+		if rOld, ok := oldMap[merged.LiveRooms[i].Url]; ok {
+			merged.LiveRooms[i].LiveId = rOld.LiveId
+		}
+	}
+	// 手工编辑"设置明文"里的斗鱼 cookie，只有换了登录账号才算换掉了一份登录态：按 acf_uid 判断。
+	// 不能整串比较后一律清票据——补一个字段、删一个过期字段这类同账号微调非常常见，
+	// 顺手清掉长期凭证的结果是自动续期静默失效，用户只看到"过几天又断流"却毫无线索。
+	// 反之若真的换了账号却保留盘上的 LTP0，后台下次排期会用原账号换票并把它的 acf_* 合并回来，
+	// 表现为"我手改的 cookie 过几天自己变了回去"（静默混号）。宁可放弃自动续期，也不能悄悄换人。
+	// 比较的是三方合并后的最终登录态与当前盘上的登录态：同账号微调、或根本没提交这一节都不会触发。
+	if oldUid, newUid := douyuCookieUid(latest.Cookies[dy.CookieHost]), douyuCookieUid(merged.Cookies[dy.CookieHost]); oldUid != newUid {
+		// cookies 整节缺失时 newUid 必然为空，那不是"换了账号"而是"没提交这一节"，不能据此作废票据。
+		if cookiesSectionEdited {
+			if merged.DouyuAuth.LTP0 != "" {
+				applog.GetLogger().Warnf("检测到斗鱼登录 Cookie 换了账号（acf_uid %s -> %s），已同时清除斗鱼长期凭证（需重新扫码才能启用自动续期）", oldUid, newUid)
+			}
+			merged.DouyuAuth = configs.DouyuAuth{}
+		}
+	}
+	// 票据因"未提交该节"而被沿用、登录 cookie 却已不在（cookies 整节被局部提交带走）时，
+	// 把排期改为"立即"：否则要空转到原排期（最长 3 天）才换回登录态，中间一直是匿名录制。
+	if merged.DouyuAuth.LTP0 != "" && douyuCookieUid(merged.Cookies[dy.CookieHost]) == "" {
+		merged.DouyuAuth.NextRefreshAt = 0
+	}
+	*latest = *merged
+}
+
+// mergeCookies 逐主机三方合并 cookies：snapshot 是用户打开页面所见，doc 是提交内容，latest 是当前最新值。
+// 文档里没写这条主机时，区分"用户把它删了"（快照里有）与"提交期间别人才加上"（快照里没有），后者要保留。
+func mergeCookies(snapshot, doc, latest map[string]string) map[string]string {
+	merged := make(map[string]string, len(doc)+len(latest))
+	for host, cookie := range doc {
+		if old, ok := snapshot[host]; ok && old == cookie {
+			// 用户没动这一条：以最新值为准（斗鱼自动续期可能已经把它换掉了）
+			if cur, ok := latest[host]; ok {
+				cookie = cur
+			}
+		}
+		merged[host] = cookie
+	}
+	for host, cookie := range latest {
+		if _, inDoc := doc[host]; inDoc {
+			continue
+		}
+		if _, wasInSnapshot := snapshot[host]; !wasInSnapshot {
+			merged[host] = cookie
+		}
+	}
+	return merged
+}
+
+func cloneStrMap(src map[string]string) map[string]string {
+	cp := make(map[string]string, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
 }
 
 func applyLiveRoomsByConfig(ctx context.Context, oldConfig *configs.Config, newConfig *configs.Config) error {
@@ -1070,20 +1533,26 @@ func applyLiveRoomsByConfig(ctx context.Context, oldConfig *configs.Config, newC
 				return err
 			}
 		} else {
-			live, ok := inst.Lives.Get(types.LiveID(room.LiveId))
+			liveObj, ok := inst.Lives.Get(types.LiveID(room.LiveId))
 			if !ok {
 				return fmt.Errorf("live id: %s can not find", room.LiveId)
 			}
-			live.UpdateLiveOptionsbyConfig(ctx, newRoom)
+			roomCtx := ctx
+			if oldConfig.SoopLiveAuth != newConfig.SoopLiveAuth && configs.GetPlatformKeyFromUrl(liveObj.GetRawUrl()) == "sooplive" {
+				roomCtx = live.WithForcedAuthRefresh(ctx)
+			}
+			if err := applyRoomLiveOptions(roomCtx, newRoom, room.Url); err != nil {
+				return err
+			}
 			if room.IsListening != newRoom.IsListening {
 				if newRoom.IsListening {
 					// start listening
-					if err := startListening(ctx, live); err != nil {
+					if err := startListening(ctx, liveObj); err != nil {
 						return err
 					}
 				} else {
 					// stop listening
-					if err := stopListening(ctx, live.GetLiveId()); err != nil {
+					if err := stopListening(ctx, liveObj.GetLiveId()); err != nil {
 						return err
 					}
 				}
@@ -1223,6 +1692,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	platformRateLimitEnabled := ratelimit.GetGlobalRateLimiter().Enabled()
 
 	// 统计每个平台的直播间（只统计正在监控的）
 	platformRooms := make(map[string][]map[string]interface{})
@@ -1235,34 +1705,35 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 		}
 
 		// 计算 LiveId（从 URL 生成，与 live/internal/genLiveId 逻辑一致）
-		var liveId string
+		var liveId types.LiveID
 		if room.LiveId != "" {
-			liveId = string(room.LiveId)
+			liveId = room.LiveId
 		} else if parsedUrl, err := url.Parse(room.Url); err == nil {
-			liveId = string(types.LiveID(utils.GetMd5String([]byte(parsedUrl.Host + parsedUrl.Path))))
+			liveId = types.LiveID(utils.GetMd5String([]byte(parsedUrl.Host + parsedUrl.Path)))
 		}
 
 		roomInfo := map[string]interface{}{
-			"url":          room.Url,
-			"is_listening": room.IsListening,
-			"quality":      room.Quality,
-			"audio_only":   room.AudioOnly,
-			"nick_name":    room.NickName,
-			"live_id":      liveId,
+			"url":                    room.Url,
+			"is_listening":           room.IsListening,
+			"quality":                room.Quality,
+			"audio_only":             room.AudioOnly,
+			"nick_name":              room.NickName,
+			"live_id":                string(liveId),
+			"video_split_strategies": room.VideoSplitStrategies,
+			"stream_preference":      room.StreamPreference,
 			"room_config": map[string]interface{}{
 				"danmaku_enable": room.DanmakuEnable,
 				"danmaku":        room.Danmaku,
 			},
 		}
 
-		// 从缓存获取直播间信息（不触发网络请求）
-		if liveInstance, ok := inst.Lives.Get(room.LiveId); ok {
-			if obj, err := inst.Cache.Get(liveInstance); err == nil {
-				if info, ok := obj.(*live.Info); ok && info != nil {
-					roomInfo["host_name"] = info.HostName
-					roomInfo["room_name"] = info.RoomName
-					roomInfo["status"] = info.Status
-				}
+		// 获取直播间基础展示信息（不触发网络请求，复用已计算的 liveId 查表）
+		if liveId != "" {
+			if liveInstance, ok := inst.Lives.Get(liveId); ok {
+				info := buildBaseLiveInfo(inst, liveInstance)
+				roomInfo["host_name"] = info.HostName
+				roomInfo["room_name"] = info.RoomName
+				roomInfo["status"] = info.Status
 			}
 		}
 
@@ -1277,6 +1748,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 		"bilibili", "douyin", "douyu", "huya", "kuaishou", "yy", "acfun",
 		"lang", "missevan", "openrec", "weibolive", "xiaohongshu", "yizhibo",
 		"hongdoufm", "zhanqi", "cc", "twitch", "qq", "huajiao", "sooplive",
+		configs.PlatformKeyM3U8,
 	}
 
 	// 构建平台统计响应
@@ -1305,7 +1777,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 
 		// 检查是否低于最小访问间隔
 		warningMessage := ""
-		if listeningCount > 0 && platformConfig.MinAccessIntervalSec > 0 && actualAccessInterval < float64(platformConfig.MinAccessIntervalSec) {
+		if platformRateLimitEnabled && listeningCount > 0 && platformConfig.MinAccessIntervalSec > 0 && actualAccessInterval < float64(platformConfig.MinAccessIntervalSec) {
 			effectiveInterval := float64(platformConfig.MinAccessIntervalSec) * float64(listeningCount)
 			warningMessage = fmt.Sprintf("当前设置下实际每个直播间的检测间隔约为 %.1f 秒（受最小访问间隔限制）", effectiveInterval)
 		}
@@ -1325,6 +1797,8 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			"warning_message":         warningMessage,
 			"out_put_path":            platformConfig.OutPutPath,
 			"ffmpeg_path":             platformConfig.FfmpegPath,
+			"video_split_strategies":  platformConfig.VideoSplitStrategies,
+			"stream_preference":       platformConfig.StreamPreference,
 		})
 		processedPlatforms[platformKey] = true
 	}
@@ -1372,6 +1846,8 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			"interval":                platformConfig.Interval,
 			"out_put_path":            platformConfig.OutPutPath,
 			"ffmpeg_path":             platformConfig.FfmpegPath,
+			"video_split_strategies":  platformConfig.VideoSplitStrategies,
+			"stream_preference":       platformConfig.StreamPreference,
 		})
 		processedPlatforms[platformKey] = true
 	}
@@ -1385,9 +1861,10 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 	}
 
 	response := map[string]interface{}{
-		"platforms":           stats,
-		"available_platforms": availablePlatforms,
-		"global_interval":     cfg.Interval,
+		"platforms":                   stats,
+		"available_platforms":         availablePlatforms,
+		"global_interval":             cfg.Interval,
+		"platform_rate_limit_enabled": platformRateLimitEnabled,
 	}
 
 	writeJSON(writer, response)
@@ -1476,6 +1953,15 @@ func previewOutputTmpl(writer http.ResponseWriter, r *http.Request) {
 	// 计算最终路径
 	absOutPutPath, _ := filepath.Abs(outPutPath)
 	previewPath := filepath.Join(absOutPutPath, buf.String())
+	if err := validatePreviewOutputFilePath(previewPath); err != nil {
+		writeJSON(writer, map[string]interface{}{
+			"success":      false,
+			"error":        err.Error(),
+			"error_type":   "path_too_long",
+			"preview_path": previewPath,
+		})
+		return
+	}
 
 	writeJSON(writer, map[string]interface{}{
 		"success":       true,
@@ -1517,6 +2003,9 @@ func (m *mockLiveForPreview) UpdateLiveOptionsbyConfig(ctx context.Context, room
 }
 func (m *mockLiveForPreview) GetLogger() *livelogger.LiveLogger { return nil }
 
+// errInvalidConfigParam 标识配置更新接口中的客户端参数校验错误（应返回 400）
+var errInvalidConfigParam = errors.New("invalid config parameter")
+
 // updateConfig 更新配置（支持部分更新）
 func updateConfig(writer http.ResponseWriter, r *http.Request) {
 	b, err := io.ReadAll(r.Body)
@@ -1547,8 +2036,12 @@ func updateConfig(writer http.ResponseWriter, r *http.Request) {
 	}, 3, 10*time.Millisecond)
 
 	if err != nil {
-		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
-			ErrNo:  http.StatusInternalServerError,
+		statusCode := http.StatusInternalServerError
+		if errors.Is(err, errInvalidConfigParam) {
+			statusCode = http.StatusBadRequest
+		}
+		writeJsonWithStatusCode(writer, statusCode, commonResp{
+			ErrNo:  statusCode,
 			ErrMsg: "更新配置失败: " + err.Error(),
 		})
 		return
@@ -1671,6 +2164,11 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 		} else if _, exists := danmaku["record_douyin_gift"]; exists && danmaku["record_douyin_gift"] == nil {
 			c.Danmaku.RecordDouyinGift = nil
 		}
+		if recordHuyaGift, ok := danmaku["record_huya_gift"].(bool); ok {
+			c.Danmaku.RecordHuyaGift = configs.BoolPtr(recordHuyaGift)
+		} else if _, exists := danmaku["record_huya_gift"]; exists && danmaku["record_huya_gift"] == nil {
+			c.Danmaku.RecordHuyaGift = nil
+		}
 		if recordGuard, ok := danmaku["record_guard"].(bool); ok {
 			c.Danmaku.RecordGuard = configs.BoolPtr(recordGuard)
 		} else if _, exists := danmaku["record_guard"]; exists && danmaku["record_guard"] == nil {
@@ -1680,6 +2178,11 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 			c.Danmaku.RecordSuperChat = configs.BoolPtr(recordSuperChat)
 		} else if _, exists := danmaku["record_super_chat"]; exists && danmaku["record_super_chat"] == nil {
 			c.Danmaku.RecordSuperChat = nil
+		}
+		if showUsername, ok := danmaku["show_username"].(bool); ok {
+			c.Danmaku.ShowUsername = configs.BoolPtr(showUsername)
+		} else if _, exists := danmaku["show_username"]; exists && danmaku["show_username"] == nil {
+			c.Danmaku.ShowUsername = nil
 		}
 		if guardPosition, ok := danmaku["guard_position"].(string); ok {
 			c.Danmaku.GuardPosition = guardPosition
@@ -1726,6 +2229,9 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 		}
 		if removeSymbolOther, ok := feature["remove_symbol_other_character"].(bool); ok {
 			c.Feature.RemoveSymbolOtherCharacter = removeSymbolOther
+		}
+		if ffmpegReconnect, ok := feature["ffmpeg_reconnect"].(bool); ok {
+			c.Feature.FfmpegReconnect = ffmpegReconnect
 		}
 	}
 
@@ -1884,6 +2390,40 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 				c.Notify.WxPusher.UIDs = uidList
 			}
 		}
+		if gotifyCfg, ok := notify["gotify"].(map[string]interface{}); ok {
+			if enable, ok := gotifyCfg["enable"].(bool); ok {
+				c.Notify.Gotify.Enable = enable
+			}
+			if serverURL, ok := gotifyCfg["serverURL"].(string); ok {
+				c.Notify.Gotify.ServerURL = strings.TrimSpace(serverURL)
+			}
+			if token, ok := gotifyCfg["token"].(string); ok {
+				c.Notify.Gotify.Token = strings.TrimSpace(token)
+			}
+			if rawPriority, exists := gotifyCfg["priority"]; exists && rawPriority != nil {
+				priority, ok := rawPriority.(float64)
+				if !ok {
+					return fmt.Errorf("%w: Gotify 消息优先级必须为 0-10 之间的整数", errInvalidConfigParam)
+				}
+				p := int(priority)
+				if float64(p) != priority || p < 0 || p > 10 {
+					return fmt.Errorf("%w: Gotify 消息优先级必须为 0-10 之间的整数", errInvalidConfigParam)
+				}
+				c.Notify.Gotify.Priority = p
+			}
+			if c.Notify.Gotify.Enable {
+				if err := gotify.ValidateServerURL(c.Notify.Gotify.ServerURL); err != nil {
+					return fmt.Errorf("%w: Gotify 服务器地址无效: %v", errInvalidConfigParam, err)
+				}
+				if c.Notify.Gotify.Token == "" {
+					return fmt.Errorf("%w: 启用 Gotify 通知时，应用 Token 不能为空", errInvalidConfigParam)
+				}
+			} else if c.Notify.Gotify.ServerURL != "" {
+				if err := gotify.ValidateServerURL(c.Notify.Gotify.ServerURL); err != nil {
+					return fmt.Errorf("%w: Gotify 服务器地址无效: %v", errInvalidConfigParam, err)
+				}
+			}
+		}
 	}
 
 	// 处理代理配置
@@ -2003,14 +2543,17 @@ func updatePlatformConfig(writer http.ResponseWriter, r *http.Request) {
 			pc.MinAccessIntervalSec = int(minInterval)
 		}
 		// 使用助手函数更新可覆盖配置
-		applyOverridableConfigUpdates(&pc.OverridableConfig, updates)
+		if err := applyOverridableConfigUpdates(&pc.OverridableConfig, updates); err != nil {
+			return err
+		}
 
-		// 验证弹幕配置有效性
+		// 验证弹幕配置有效性（同时根据平台清理不适用的字段）
 		if pc.Danmaku != nil {
 			candidate := *pc.Danmaku
 			if err := candidate.ValidateWithPlatform(platformKey); err != nil {
 				return fmt.Errorf("弹幕参数无效: %w", err)
 			}
+			configs.StripIrrelevantDanmakuFields(pc.Danmaku, platformKey)
 		}
 
 		c.PlatformConfigs[platformKey] = pc
@@ -2018,8 +2561,12 @@ func updatePlatformConfig(writer http.ResponseWriter, r *http.Request) {
 	}, 3, 10*time.Millisecond)
 
 	if err != nil {
-		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
-			ErrNo:  http.StatusInternalServerError,
+		status := http.StatusInternalServerError
+		if errors.Is(err, errInvalidVideoSplitStrategies) {
+			status = http.StatusBadRequest
+		}
+		writeJsonWithStatusCode(writer, status, commonResp{
+			ErrNo:  status,
 			ErrMsg: "更新平台配置失败: " + err.Error(),
 		})
 		return
@@ -2080,15 +2627,30 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 
 	// 记录更新前的 NotifyOnly 状态，用于判断是否需要自动开始录制
 	var wasNotifyOnly bool
+	var updatedRoom configs.LiveRoom
+	var originalURL string
 	inst := instance.GetInstance(r.Context())
 
 	_, err = configs.UpdateWithRetry(func(c *configs.Config) error {
-		// 查找直播间（先按 LiveId，回退按 URL 计算的 hash）
+		// 查找直播间（先按 LiveId，再通过运行态 inst.Lives 按 ID 反查 URL，最后回退按 URL 计算的 hash）
 		roomIdx := -1
 		for i, room := range c.LiveRooms {
 			if string(room.LiveId) == liveId {
 				roomIdx = i
 				break
+			}
+		}
+		// 对使用 CustomLiveId 的平台（如斗鱼/YY/花椒），或配置中的 LiveId 尚未回填/刚完成初始化交接时，
+		// 通过运行态 inst.Lives 反查 RawUrl 以精准匹配配置项。
+		if roomIdx == -1 && inst != nil {
+			if liveObj, ok := inst.Lives.Get(types.LiveID(liveId)); ok && liveObj != nil {
+				rawURL := liveObj.GetRawUrl()
+				for i, room := range c.LiveRooms {
+					if room.Url == rawURL {
+						roomIdx = i
+						break
+					}
+				}
 			}
 		}
 		// LiveId 可能未初始化（yaml:"-"），回退按 URL 计算 hash 匹配
@@ -2112,6 +2674,7 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 
 		// 保存更新前的 NotifyOnly 状态
 		wasNotifyOnly = room.NotifyOnly
+		originalURL = room.Url
 
 		// 更新直播间特有字段
 		if url, ok := updates["url"].(string); ok {
@@ -2119,6 +2682,9 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 		}
 		if isListening, ok := updates["is_listening"].(bool); ok {
 			room.IsListening = isListening
+		}
+		if pinned, ok := updates["pinned"].(bool); ok {
+			room.Pinned = pinned
 		}
 		if quality, ok := updates["quality"].(float64); ok {
 			room.Quality = int(quality)
@@ -2134,7 +2700,9 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 		}
 
 		// 更新可覆盖配置
-		applyOverridableConfigUpdates(&room.OverridableConfig, updates)
+		if err := applyOverridableConfigUpdates(&room.OverridableConfig, updates); err != nil {
+			return err
+		}
 
 		// 验证弹幕配置有效性（同时根据平台清理不适用的字段）
 		if room.Danmaku != nil {
@@ -2143,15 +2711,29 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 			if err := candidate.ValidateWithPlatform(platformKey); err != nil {
 				return fmt.Errorf("弹幕参数无效: %w", err)
 			}
+			configs.StripIrrelevantDanmakuFields(room.Danmaku, platformKey)
 		}
 
+		updatedRoom = *room
 		return nil
 	}, 3, 10*time.Millisecond)
 
 	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errInvalidVideoSplitStrategies) {
+			status = http.StatusBadRequest
+		}
+		writeJsonWithStatusCode(writer, status, commonResp{
+			ErrNo:  status,
+			ErrMsg: "更新直播间配置失败: " + err.Error(),
+		})
+		return
+	}
+
+	if err := applyRoomLiveOptions(r.Context(), &updatedRoom, originalURL); err != nil {
 		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
 			ErrNo:  http.StatusInternalServerError,
-			ErrMsg: "更新直播间配置失败: " + err.Error(),
+			ErrMsg: "直播间配置已保存，但应用运行时选项失败: " + err.Error(),
 		})
 		return
 	}
@@ -2162,8 +2744,7 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 			// 检查是否正在直播（通过缓存）
 			liveObj, ok := inst.Lives.Get(types.LiveID(liveId))
 			if ok {
-				if obj, err := inst.Cache.Get(liveObj); err == nil && obj != nil {
-					liveInfo := obj.(*live.Info)
+				if liveInfo, err := inst.Cache.Get(liveObj); err == nil && liveInfo != nil {
 					if liveInfo.Status {
 						// 正在直播，检查是否已经在录制
 						recorderMgr, ok := inst.RecorderManager.(recorders.Manager)
@@ -2185,13 +2766,57 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if pinned, ok := updates["pinned"].(bool); ok {
+		broadcastLiveID := resolveRoomLiveID(inst, &updatedRoom, originalURL, types.LiveID(liveId))
+		GetSSEHub().BroadcastListChange(broadcastLiveID, "pin_change", map[string]interface{}{
+			"live_id": string(broadcastLiveID),
+			"pinned":  pinned,
+		})
+	}
+
 	writeJSON(writer, commonResp{
 		Data: "OK",
 	})
 }
 
-// applyOverridableConfigUpdates 统一处理可覆盖配置的更新
-func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[string]interface{}) {
+var errInvalidVideoSplitStrategies = errors.New("video_split_strategies 无效")
+
+// applyOverridableConfigUpdates 统一处理可覆盖配置的更新，并向调用方返回分片策略校验错误。
+func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[string]interface{}) error {
+	// 分片策略作为整体覆盖；显式 null 清除覆盖并恢复平台/全局继承。
+	if value, exists := updates["video_split_strategies"]; exists {
+		if value == nil {
+			oc.VideoSplitStrategies = nil
+		} else {
+			fields, ok := value.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("%w: 必须是对象或 null", errInvalidVideoSplitStrategies)
+			}
+			for _, field := range []string{"on_room_name_changed", "max_duration", "max_file_size"} {
+				if value, exists := fields[field]; exists && value == nil {
+					return fmt.Errorf("%w: %s 不能是 null", errInvalidVideoSplitStrategies, field)
+				}
+			}
+			strategies := configs.VideoSplitStrategies{}
+			if oc.VideoSplitStrategies != nil {
+				strategies = *oc.VideoSplitStrategies
+			}
+			data, err := json.Marshal(fields)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errInvalidVideoSplitStrategies, err)
+			}
+			decoder := json.NewDecoder(bytes.NewReader(data))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&strategies); err != nil {
+				return fmt.Errorf("%w: %v", errInvalidVideoSplitStrategies, err)
+			}
+			if err := strategies.Validate(); err != nil {
+				return fmt.Errorf("%w: %v", errInvalidVideoSplitStrategies, err)
+			}
+			oc.VideoSplitStrategies = &strategies
+		}
+	}
+
 	if interval, ok := updates["interval"].(float64); ok {
 		val := int(interval)
 		oc.Interval = &val
@@ -2235,6 +2860,9 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 		}
 		if enableFlvProxySegment, ok := feature["enable_flv_proxy_segment"].(bool); ok {
 			oc.Feature.EnableFlvProxySegment = enableFlvProxySegment
+		}
+		if ffmpegReconnect, ok := feature["ffmpeg_reconnect"].(bool); ok {
+			oc.Feature.FfmpegReconnect = ffmpegReconnect
 		}
 	}
 
@@ -2345,6 +2973,11 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 		} else if _, exists := danmaku["record_douyin_gift"]; exists && danmaku["record_douyin_gift"] == nil {
 			oc.Danmaku.RecordDouyinGift = nil
 		}
+		if recordHuyaGift, ok := danmaku["record_huya_gift"].(bool); ok {
+			oc.Danmaku.RecordHuyaGift = configs.BoolPtr(recordHuyaGift)
+		} else if _, exists := danmaku["record_huya_gift"]; exists && danmaku["record_huya_gift"] == nil {
+			oc.Danmaku.RecordHuyaGift = nil
+		}
 		if recordGuard, ok := danmaku["record_guard"].(bool); ok {
 			oc.Danmaku.RecordGuard = configs.BoolPtr(recordGuard)
 		} else if _, exists := danmaku["record_guard"]; exists && danmaku["record_guard"] == nil {
@@ -2354,6 +2987,11 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 			oc.Danmaku.RecordSuperChat = configs.BoolPtr(recordSuperChat)
 		} else if _, exists := danmaku["record_super_chat"]; exists && danmaku["record_super_chat"] == nil {
 			oc.Danmaku.RecordSuperChat = nil
+		}
+		if showUsername, ok := danmaku["show_username"].(bool); ok {
+			oc.Danmaku.ShowUsername = configs.BoolPtr(showUsername)
+		} else if _, exists := danmaku["show_username"]; exists && danmaku["show_username"] == nil {
+			oc.Danmaku.ShowUsername = nil
 		}
 		if guardPosition, ok := danmaku["guard_position"].(string); ok {
 			oc.Danmaku.GuardPosition = guardPosition
@@ -2365,6 +3003,144 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 		// 显式 null → 清除覆盖，恢复继承
 		oc.Danmaku = nil
 	}
+	return nil
+}
+
+// roomLiveOptionsLockKeys 构造房间互斥锁的别名键集合。不同房间不共用一把全局锁，
+// 而同一房间的添加、删除、配置热更新与别名冲突清理通过 instance.LockRoomKeys 串行化。
+func roomLiveOptionsLockKeys(room *configs.LiveRoom, originalURL string) []string {
+	keys := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	add := func(prefix, value string) {
+		if value == "" {
+			return
+		}
+		key := prefix + value
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	add("id:", string(room.LiveId))
+	add("url:", originalURL)
+	add("url:", room.Url)
+	// 初始化回填 LiveId 或通过 ID 修改 URL 时，同一房间在两个请求快照中的标识可能
+	// 不同。把当前配置中的 ID 和 URL 也注册为别名，仍然落到同一个锁条目。
+	if current, ok := latestRoomForLiveOptions(room, originalURL); ok {
+		add("id:", string(current.LiveId))
+		add("url:", current.Url)
+	}
+	return keys
+}
+
+func lockRoomLiveOptions(room *configs.LiveRoom, originalURL string) func() {
+	return instance.LockRoomKeys(roomLiveOptionsLockKeys(room, originalURL)...)
+}
+
+func latestRoomForLiveOptions(room *configs.LiveRoom, originalURL string) (configs.LiveRoom, bool) {
+	cfg := configs.GetCurrentConfig()
+	if cfg == nil {
+		return configs.LiveRoom{}, false
+	}
+	if room.LiveId != "" {
+		for i := range cfg.LiveRooms {
+			if cfg.LiveRooms[i].LiveId == room.LiveId {
+				return cfg.LiveRooms[i], true
+			}
+		}
+	}
+	for _, candidateURL := range []string{room.Url, originalURL} {
+		if candidateURL == "" {
+			continue
+		}
+		if current, err := cfg.GetLiveRoomByUrl(candidateURL); err == nil {
+			return *current, true
+		}
+	}
+	return configs.LiveRoom{}, false
+}
+
+func findRoomLive(inst *instance.Instance, room *configs.LiveRoom, originalURL string) live.Live {
+	if room.LiveId != "" {
+		if liveObj, ok := inst.Lives.Get(room.LiveId); ok {
+			return liveObj
+		}
+	}
+	var liveObj live.Live
+	inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
+		rawURL := candidate.GetRawUrl()
+		if rawURL == room.Url || rawURL == originalURL {
+			liveObj = candidate
+			return false
+		}
+		return true
+	})
+	return liveObj
+}
+
+func resolveRoomLiveID(inst *instance.Instance, room *configs.LiveRoom, originalURL string, fallback types.LiveID) types.LiveID {
+	if inst != nil && room != nil {
+		if liveObj := findRoomLive(inst, room, originalURL); liveObj != nil {
+			if id := liveObj.GetLiveId(); id != "" {
+				return id
+			}
+		}
+	}
+	if room != nil && room.LiveId != "" {
+		return room.LiveId
+	}
+	if fallback != "" {
+		return fallback
+	}
+	candidateURLs := []string{originalURL}
+	if room != nil && room.Url != "" {
+		candidateURLs = []string{room.Url, originalURL}
+	}
+	for _, candidateURL := range candidateURLs {
+		if candidateURL == "" {
+			continue
+		}
+		if parsedURL, err := url.Parse(candidateURL); err == nil {
+			return types.LiveID(utils.GetMd5String([]byte(parsedURL.Host + parsedURL.Path)))
+		}
+	}
+	return ""
+}
+
+// applyRoomLiveOptions 在配置提交成功后同步现有 Live，录制参数由下一次录制采用。
+func applyRoomLiveOptions(ctx context.Context, room *configs.LiveRoom, originalURL string) error {
+	unlock := lockRoomLiveOptions(room, originalURL)
+	defer unlock()
+
+	currentRoom, ok := latestRoomForLiveOptions(room, originalURL)
+	if !ok {
+		// 房间已被后续配置删除或替换，不能再应用调用方捕获的旧快照。
+		return nil
+	}
+
+	inst := instance.GetInstance(ctx)
+	for range 3 {
+		liveObj := findRoomLive(inst, &currentRoom, originalURL)
+		if liveObj == nil {
+			// 尚未创建的 Live 会在初始化时读取已保存的配置。
+			return nil
+		}
+		runtimeRoom := currentRoom
+		runtimeRoom.Url = liveObj.GetRawUrl()
+		if err := liveObj.UpdateLiveOptionsbyConfig(ctx, &runtimeRoom); err != nil {
+			return err
+		}
+
+		// InitializingLive 完成时会用新的 WrappedLive 替换 map 条目。若交接发生在
+		// 查找之后，旧包装器虽更新了共享的 OriginalLive，缓存键却已失效；继续对
+		// 当前活动包装器应用一次，直到 map 中的对象稳定。
+		current := findRoomLive(inst, &currentRoom, originalURL)
+		if current == nil || current == liveObj {
+			return nil
+		}
+	}
+	return errors.New("直播间初始化交接期间运行态对象持续变化")
 }
 
 // updateRoomConfig 更新直播间配置
@@ -2400,6 +3176,7 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var updatedRoom configs.LiveRoom
 	_, err = configs.UpdateWithRetry(func(c *configs.Config) error {
 		room, err := c.GetLiveRoomByUrl(decodedUrl)
 		if err != nil {
@@ -2413,6 +3190,9 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 		if audioOnly, ok := updates["audio_only"].(bool); ok {
 			room.AudioOnly = audioOnly
 		}
+		if pinned, ok := updates["pinned"].(bool); ok {
+			room.Pinned = pinned
+		}
 		if notifyOnly, ok := updates["notify_only"].(bool); ok {
 			room.NotifyOnly = notifyOnly
 		}
@@ -2421,7 +3201,9 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 		}
 
 		// 处理可覆盖配置（弹幕、interval、outPutPath、ffmpegPath 等）
-		applyOverridableConfigUpdates(&room.OverridableConfig, updates)
+		if err := applyOverridableConfigUpdates(&room.OverridableConfig, updates); err != nil {
+			return err
+		}
 
 		// 验证弹幕配置（同时根据平台清理不适用的字段）
 		if room.Danmaku != nil {
@@ -2430,17 +3212,40 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 			if err := candidate.ValidateWithPlatform(platformKey); err != nil {
 				return fmt.Errorf("弹幕配置无效: %w", err)
 			}
+			configs.StripIrrelevantDanmakuFields(room.Danmaku, platformKey)
 		}
 
+		updatedRoom = *room
 		return nil
 	}, 3, 10*time.Millisecond)
 
 	if err != nil {
-		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
-			ErrNo:  http.StatusInternalServerError,
+		status := http.StatusInternalServerError
+		if errors.Is(err, errInvalidVideoSplitStrategies) {
+			status = http.StatusBadRequest
+		}
+		writeJsonWithStatusCode(writer, status, commonResp{
+			ErrNo:  status,
 			ErrMsg: "更新直播间配置失败: " + err.Error(),
 		})
 		return
+	}
+
+	if err := applyRoomLiveOptions(r.Context(), &updatedRoom, decodedUrl); err != nil {
+		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
+			ErrNo:  http.StatusInternalServerError,
+			ErrMsg: "直播间配置已保存，但应用运行时选项失败: " + err.Error(),
+		})
+		return
+	}
+
+	if pinned, ok := updates["pinned"].(bool); ok {
+		inst := instance.GetInstance(r.Context())
+		broadcastLiveID := resolveRoomLiveID(inst, &updatedRoom, decodedUrl, "")
+		GetSSEHub().BroadcastListChange(broadcastLiveID, "pin_change", map[string]interface{}{
+			"live_id": string(broadcastLiveID),
+			"pinned":  pinned,
+		})
 	}
 
 	writeJSON(writer, commonResp{
@@ -2488,8 +3293,8 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	files, err := os.ReadDir(absPath)
-	if err != nil {
+	listing, err := utils.ReadRecordingDirectory(absPath)
+	if err != nil && listing.Entries == nil {
 		writeJSON(writer, commonResp{
 			ErrMsg: "获取目录失败",
 		})
@@ -2508,13 +3313,32 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 
 	// 浏览 videos/ 目录时，为每个视频条目附加兄弟 danmaku/ 中实际存在的
 	// ASS/XML 侧车；PART 根基名由统一 SidecarPaths 规则处理。
-	// 返回的 subtitle_file / danmaku_files 是相对 OutPutPath 的完整正斜杠路径。
+	// 返回的 subtitle_file / danmaku_files 是相对 OutPutPath 的完整正斜杠路径，
+	// 并保留磁盘上的真实文件名大小写。
 	absBase, _ := filepath.Abs(cfg.OutPutPath)
 	isVideoLayoutDir := filepath.Base(absPath) == sidecar.VideoDirName
+	var dmDir string
+	var dmListing utils.RecordingDirectory
+	dmByKey := map[string]string{}
+	if isVideoLayoutDir {
+		dmDir = filepath.Join(filepath.Dir(absPath), sidecar.DanmakuDirName)
+		if dl, dlErr := utils.ReadRecordingDirectory(dmDir); dlErr == nil || dl.Entries != nil {
+			dmListing = dl
+			for _, entry := range dmListing.Entries {
+				if entry.IsDir() || !sidecar.IsDanmaku(entry.Name()) {
+					continue
+				}
+				// 按目录大小写规则索引，区分大小写系统保留精确键，忽略大小写系统自动归一。
+				key := dmListing.Key(utils.RecordingBase(entry.Name())) + strings.ToLower(filepath.Ext(entry.Name()))
+				if _, exists := dmByKey[key]; !exists {
+					dmByKey[key] = filepath.Join(dmDir, entry.Name())
+				}
+			}
+		}
+	}
 
-	// Second pass: build response, attaching subtitle info to video files
-	jsonFiles := make([]jsonFile, 0, len(files))
-	for _, file := range files {
+	jsonFiles := make([]jsonFile, 0, len(listing.Entries))
+	for _, file := range listing.Entries {
 		info, err := file.Info()
 		if err != nil {
 			continue
@@ -2527,21 +3351,24 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		if !file.IsDir() {
 			jf.Size = info.Size()
 		}
-		// 仅对 videos/ 目录内的视频建立侧车关联。
-		if isVideoLayoutDir && !file.IsDir() {
+		// 仅对 videos/ 目录内的视频文件建立侧车关联（排除封面图等非视频文件）。
+		if isVideoLayoutDir && !file.IsDir() && sidecar.IsVideo(file.Name()) && len(dmByKey) > 0 {
 			videoAbsPath := filepath.Join(absPath, file.Name())
 			for _, candidate := range sidecar.SidecarPaths(videoAbsPath) {
-				if _, err := os.Stat(candidate); err != nil {
+				candName := filepath.Base(candidate)
+				key := dmListing.Key(utils.RecordingBase(candName)) + strings.ToLower(filepath.Ext(candName))
+				actualPath, ok := dmByKey[key]
+				if !ok {
 					continue
 				}
-				rel, relErr := filepath.Rel(absBase, candidate)
+				rel, relErr := filepath.Rel(absBase, actualPath)
 				if relErr != nil {
 					continue
 				}
 				relSlash := filepath.ToSlash(rel)
 				jf.DanmakuFiles = append(jf.DanmakuFiles, relSlash)
 				// subtitle_file 指向顺序中第一个 ASS（PART 自身基名优先于根基名）。
-				if strings.EqualFold(filepath.Ext(candidate), ".ass") && jf.SubtitleFile == "" {
+				if strings.EqualFold(filepath.Ext(actualPath), ".ass") && jf.SubtitleFile == "" {
 					jf.SubtitleFile = relSlash
 				}
 			}
@@ -2590,11 +3417,24 @@ func isVideoFilePath(filePath string) bool {
 	return sidecar.IsVideo(filePath)
 }
 
-// removeDanmakuSidecars 删除视频关联的 ASS/XML 弹幕文件，PART 视频同时处理根侧车。
+// removeDanmakuSidecars 删除视频关联的 ASS/XML 弹幕文件。
+// 总是删除精确同基名侧车；对于 PART 分段共享的根基名侧车，
+// 仅当兄弟 videos/ 目录中已不存在其他关联视频或分段时才删除。
 // 视频不在新布局中时不做任何操作，避免触碰旧同目录布局文件。
 func removeDanmakuSidecars(videoPath string) {
-	for _, path := range sidecar.SidecarPaths(videoPath) {
+	dmDir := sidecar.DanmakuDir(videoPath)
+	if dmDir == "" {
+		return
+	}
+	for _, path := range sidecar.ExactSidecarPaths(videoPath) {
 		_ = os.Remove(path)
+	}
+	if rootBase, ok := sidecar.PartRootBase(sidecar.Base(videoPath)); ok {
+		videoDir := filepath.Dir(videoPath)
+		if !sidecar.HasVideoForBase(videoDir, rootBase) {
+			_ = os.Remove(filepath.Join(dmDir, rootBase+".ass"))
+			_ = os.Remove(filepath.Join(dmDir, rootBase+".xml"))
+		}
 	}
 }
 
@@ -2745,14 +3585,15 @@ func deleteFile(writer http.ResponseWriter, r *http.Request) {
 		isDir = info.IsDir()
 	}
 
-	// 删除关联的 ASS/XML 弹幕文件
-	if !isDir && isVideoFilePath(absPath) {
-		removeDanmakuSidecars(absPath)
-	}
-
 	if err := os.RemoveAll(absPath); err != nil {
 		writeJSON(writer, commonResp{ErrNo: 500, ErrMsg: "删除失败: " + translateOSError(err)})
 		return
+	}
+
+	// 视频成功删除后再清理关联的 ASS/XML 弹幕文件，避免视频删除失败时弹幕被误删，
+	// 且 PART 根侧车能准确判断是否仍有其他分段视频存在。
+	if !isDir && isVideoFilePath(absPath) {
+		removeDanmakuSidecars(absPath)
 	}
 
 	// 清除上传标记
@@ -2913,14 +3754,13 @@ func batchDeleteFiles(writer http.ResponseWriter, r *http.Request) {
 			isDir = info.IsDir()
 		}
 
-		// 删除关联的 ASS/XML 弹幕文件
-		if !isDir && isVideoFilePath(absPath) {
-			removeDanmakuSidecars(absPath)
-		}
-
 		if err := os.RemoveAll(absPath); err != nil {
 			results = append(results, Result{Path: path, Success: false, Message: translateOSError(err)})
 		} else {
+			// 视频成功删除后再清理关联的 ASS/XML 弹幕文件
+			if !isDir && isVideoFilePath(absPath) {
+				removeDanmakuSidecars(absPath)
+			}
 			// 清除上传标记
 			if isDir {
 				allMarks, _ := metadata.GetStore().GetAll(r.Context(), metadata.NamespaceUploaded)
@@ -2944,6 +3784,11 @@ func getLiveHostCookie(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
 	hostCookieMap := make(map[string]*live.InfoCookie)
 	keys := make([]string, 0)
+	// 配置在启动早期可能尚未就绪，取一次快照统一使用，避免逐房间重复解引用
+	allCookies := map[string]string{}
+	if cfg := configs.GetCurrentConfig(); cfg != nil {
+		allCookies = cfg.Cookies
+	}
 	inst.Lives.Range(func(_ types.LiveID, v live.Live) bool {
 		urltmp, _ := url.Parse(v.GetRawUrl())
 		if _, ok := hostCookieMap[urltmp.Host]; ok {
@@ -2951,7 +3796,7 @@ func getLiveHostCookie(writer http.ResponseWriter, r *http.Request) {
 		}
 		host := urltmp.Host
 		platformName := v.GetPlatformCNName()
-		if cookie, ok := configs.GetCurrentConfig().Cookies[host]; ok {
+		if cookie, ok := allCookies[host]; ok {
 			tmp := &live.InfoCookie{Platform_cn_name: platformName, Host: host, Cookie: cookie}
 			hostCookieMap[host] = tmp
 		} else {
@@ -2961,6 +3806,18 @@ func getLiveHostCookie(writer http.ResponseWriter, r *http.Request) {
 		keys = append(keys, host)
 		return true
 	})
+	// 斗鱼扫码入口兜底：列表行只由"运行中的房间 host"推导，用户删掉全部斗鱼房间后
+	// 既看不到自动续期失败提醒、也无法重新扫码。只要后端仍持有斗鱼凭证就固定补一行。
+	if cfg := configs.GetCurrentConfig(); cfg != nil {
+		if _, ok := hostCookieMap[dy.CookieHost]; !ok && (cfg.DouyuAuth.LTP0 != "" || cfg.Cookies[dy.CookieHost] != "") {
+			hostCookieMap[dy.CookieHost] = &live.InfoCookie{
+				Platform_cn_name: "斗鱼",
+				Host:             dy.CookieHost,
+				Cookie:           cfg.Cookies[dy.CookieHost],
+			}
+			keys = append(keys, dy.CookieHost)
+		}
+	}
 	sort.Strings(keys)
 	result := make([]*live.InfoCookie, 0)
 	for _, v := range keys {
@@ -2969,8 +3826,12 @@ func getLiveHostCookie(writer http.ResponseWriter, r *http.Request) {
 	writeJSON(writer, result)
 }
 
+// applyCookiesToLives 把 newCfg 中属于 hosts 的房间重新套用 cookie。
+// 注意：newCfg 只用于"枚举哪些房间要刷新"，实际生效的 cookie 由
+// UpdateLiveOptionsbyConfig 从全局当前配置现读；因此调用方必须在
+// 配置更新（CAS 提交）成功之后调用，否则刷到的可能是并发写入的更新值。
 func applyCookiesToLives(ctx context.Context, newCfg *configs.Config, hosts ...string) {
-	inst := instance.GetInstance(ctx)
+	ctx = live.WithForcedAuthRefresh(ctx)
 	hostSet := make(map[string]struct{}, len(hosts))
 	for _, host := range hosts {
 		hostSet[host] = struct{}{}
@@ -2985,21 +3846,9 @@ func applyCookiesToLives(ctx context.Context, newCfg *configs.Config, hosts ...s
 			continue
 		}
 
-		liveObj, _ := inst.Lives.Get(room.LiveId)
-		if liveObj == nil {
-			inst.Lives.Range(func(_ types.LiveID, l live.Live) bool {
-				if l.GetRawUrl() == room.Url {
-					liveObj = l
-					return false
-				}
-				return true
-			})
+		if err := applyRoomLiveOptions(ctx, &room, room.Url); err != nil {
+			applog.GetLogger().WithError(err).Warn("应用直播间登录态失败: " + string(room.LiveId) + " " + room.Url)
 		}
-		if liveObj == nil {
-			applog.GetLogger().Warn("can't find live by id or url: " + string(room.LiveId) + " " + room.Url)
-			continue
-		}
-		liveObj.UpdateLiveOptionsbyConfig(ctx, &room)
 	}
 }
 
@@ -3015,7 +3864,9 @@ func putLiveHostCookie(writer http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	data := gjson.ParseBytes(b)
 
-	host := data.Get("Host").Str
+	// host 先归一为标准域名：房间 URL 与 Cookies 键都用标准 host，别名提交若不归一，
+	// 斗鱼分支（清长期凭证）和热应用（按 host 匹配房间）都会静默不命中。
+	host := configs.NormalizeCookieHost(data.Get("Host").Str)
 	cookie := data.Get("Cookie").Str
 	if cookie == "" {
 
@@ -3030,7 +3881,40 @@ func putLiveHostCookie(writer http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 使用统一 Update 接口更新 Cookies
-	newCfg, err := configs.SetCookie(host, cookie)
+	// 斗鱼特殊处理：手动改写/清空 cookie 视为用户显式接管登录态，必须同时清除长期凭证 LTP0 与续期日程，
+	// 否则后台 keeper 会在下次续期时用旧 LTP0 换票，把用户刚写入（或删除）的 cookie 覆盖回去（幽灵恢复/静默换账号）。
+	var newCfg *configs.Config
+	if host == dy.CookieHost {
+		newCfg, err = configs.UpdateWithRetry(func(c *configs.Config) error {
+			// 浏览器导出的 www.douyu.com cookie 常连带 passport 域的 LTP0（domain=.douyu.com）。
+			// 长期凭证只应留在 DouyuAuth.LTP0 一处：混进 Cookies 后 /api/cookies 会把它明文回传浏览器，
+			// 而且请求主站本来也不需要这张票。
+			stored := configs.DropCookieFields(strings.TrimSpace(cookie), "LTP0")
+			oldUid := douyuCookieUid(c.Cookies[host])
+			if stored == "" {
+				delete(c.Cookies, host)
+			} else {
+				if c.Cookies == nil {
+					c.Cookies = make(map[string]string)
+				}
+				c.Cookies[host] = stored
+			}
+			// 只在"换账号"或"显式存一份未登录 cookie"时作废票据，而不是只要动过 cookie 就清：
+			// 同账号补/删非登录字段很常见，顺手清掉票据会让自动续期从此静默失效，
+			// 用户只看到"过几天又断流"。反之新的 cookie 里没有 acf_uid，说明用户在主动退出登录，
+			// 留着票据就会被后台换票恢复成登录态。
+			newUid := douyuCookieUid(stored)
+			if newUid != oldUid || newUid == "" {
+				if c.DouyuAuth.LTP0 != "" {
+					applog.GetLogger().Warnf("斗鱼登录 Cookie 被手工替换为另一份登录态（acf_uid %s -> %s），已清除长期凭证（需重新扫码才能启用自动续期）", oldUid, newUid)
+				}
+				c.DouyuAuth = configs.DouyuAuth{}
+			}
+			return nil
+		}, 3, 10*time.Millisecond)
+	} else {
+		newCfg, err = configs.SetCookie(host, cookie)
+	}
 	if err != nil {
 		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
 			ErrNo:  http.StatusInternalServerError,
@@ -3039,9 +3923,8 @@ func putLiveHostCookie(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 	applyCookiesToLives(ctx, newCfg, host)
-	if err := newCfg.Marshal(); err != nil {
-		applog.GetLogger().Error("failed to persistence config: " + err.Error())
-	}
+	// 不再额外 Marshal：上面的 UpdateWithRetry/SetCookie 已在 updateMu 锁内落过盘。
+	// 在锁外重写同一个快照，会把期间后台续期刚写好的 DouyuAuth/新 cookie 盖回旧值（盘上比内存旧，重启才显现）。
 	writeJSON(writer, commonResp{
 		Data: "OK",
 	})
@@ -3658,48 +4541,81 @@ func pollBilibiliQRCode(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 尝试解析响应，如果是成功状态，尝试从 Cookie 中提取 sid 并附加到 URL
-	var result struct {
-		Code int `json:"code"`
-		Data struct {
-			Code int    `json:"code"`
-			Url  string `json:"url"`
-		} `json:"data"`
+	// 登录成功时 B 站把凭证放在响应头 Set-Cookie 里下发，body 的 data.url 只有一个跳转地址，
+	// 前端光解析 data.url 拼不出 SESSDATA，所以这里把登录字段补进 data.cookies 再回传。
+	body = attachBilibiliLoginCookies(body, resp.Cookies())
+
+	writer.Header().Set("Content-Type", "application/json")
+	writer.Write(body)
+}
+
+// biliLoginCookieNames 是录制与弹幕真正需要的 B 站 Cookie 字段。
+// buvid、_uuid 这类埋点字段不回传，避免被写进配置文件。
+var biliLoginCookieNames = map[string]bool{
+	"SESSDATA":          true,
+	"bili_jct":          true,
+	"DedeUserID":        true,
+	"DedeUserID__ckMd5": true,
+	"sid":               true,
+}
+
+// attachBilibiliLoginCookies 在轮询返回登录成功时，把登录字段汇总到 data.cookies，
+// 其余上游字段原样保留；非成功状态或解析失败都返回原始 body。
+func attachBilibiliLoginCookies(body []byte, cookies []*http.Cookie) []byte {
+	var result map[string]interface{}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	// 必须用 UseNumber：默认会把所有数字解析成 float64，重新 Marshal 时
+	// 超过 2^53 的整数（B 站以后可能回 mid/room_id 这类大整数）会被静默截断成近似值。
+	decoder.UseNumber()
+	if err := decoder.Decode(&result); err != nil {
+		applog.GetLogger().Error("轮询登录状态解析 JSON 失败: " + err.Error())
+		return body
+	}
+	data, ok := result["data"].(map[string]interface{})
+	if !ok || !isJSONZero(result["code"]) || !isJSONZero(data["code"]) {
+		return body
 	}
 
-	if err := json.Unmarshal(body, &result); err != nil {
-		applog.GetLogger().Error("轮询登录状态解析 JSON 失败: " + err.Error())
-	} else if result.Code == 0 && result.Data.Code == 0 && result.Data.Url != "" {
-		// 登录成功，检查响应头中的 Cookie
-		u, err := url.Parse(result.Data.Url)
-		if err != nil {
-			applog.GetLogger().Error("解析登录回调 URL 失败: " + err.Error() + ", URL: " + result.Data.Url)
-		} else {
-			q := u.Query()
-			foundExtra := false
-			if resp.Response != nil {
-				for _, cookie := range resp.Cookies() {
-					if cookie.Name == "sid" && q.Get("sid") == "" {
-						q.Set("sid", cookie.Value)
-						foundExtra = true
-					}
-				}
-			}
-			if foundExtra {
-				u.RawQuery = q.Encode()
-				result.Data.Url = u.String()
-				newBody, err := json.Marshal(result)
-				if err != nil {
-					applog.GetLogger().Error("序列化增强后的登录结果失败: " + err.Error())
-				} else {
-					body = newBody
+	login := make(map[string]string)
+	// 上游也可能把字段挂在 data.url 的 query 上（原实现只从 URL 里取 sid），这里一并收进来，
+	// 同名时 Set-Cookie 的值优先。
+	if rawURL, _ := data["url"].(string); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil {
+			for name, values := range u.Query() {
+				if biliLoginCookieNames[name] && len(values) > 0 {
+					login[name] = values[0]
 				}
 			}
 		}
 	}
+	for _, c := range cookies {
+		if biliLoginCookieNames[c.Name] && c.Value != "" {
+			login[c.Name] = c.Value
+		}
+	}
+	if len(login) == 0 {
+		return body
+	}
 
-	writer.Header().Set("Content-Type", "application/json")
-	writer.Write(body)
+	data["cookies"] = login
+	newBody, err := json.Marshal(result)
+	if err != nil {
+		applog.GetLogger().Error("序列化增强后的登录结果失败: " + err.Error())
+		return body
+	}
+	return newBody
+}
+
+// isJSONZero 判断 json 数值字段是否为 0（配合 UseNumber，数值是 json.Number）。
+func isJSONZero(v interface{}) bool {
+	switch number := v.(type) {
+	case json.Number:
+		return number.String() == "0"
+	case float64:
+		return number == 0
+	default:
+		return false
+	}
 }
 
 // verifyBilibiliCookie 验证哔哩哔哩 Cookie 有效性
@@ -3730,6 +4646,104 @@ func verifyBilibiliCookie(writer http.ResponseWriter, r *http.Request) {
 	}
 	writer.Header().Set("Content-Type", "application/json")
 	writer.Write(body)
+}
+
+// getDouyuQRCode 获取斗鱼扫码登录二维码（后端代理 passport.douyu.com，
+// 规避跨域与 WAF 对非浏览器来源请求的拦截）
+func getDouyuQRCode(writer http.ResponseWriter, r *http.Request) {
+	session, err := dy.GenerateLoginQRCode(r.Context())
+	if err != nil {
+		applog.GetLogger().WithError(err).Warn("获取斗鱼登录二维码失败")
+		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
+			ErrNo:  http.StatusInternalServerError,
+			ErrMsg: "获取斗鱼登录二维码失败: " + err.Error(),
+		})
+		return
+	}
+	writeJSON(writer, commonResp{Data: session})
+}
+
+// pollDouyuQRCode 轮询斗鱼扫码登录状态；用户在手机端确认成功后，
+// 后端自动用回调 URL 换取登录 cookie 并写入 configs.Cookies["www.douyu.com"]，
+// 同步应用到运行中的斗鱼房间（录制流请求将携带该 cookie，消除约 5 分钟的匿名断流）。
+func pollDouyuQRCode(writer http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	result, err := dy.PollLoginQRCode(r.Context(), code)
+	if err != nil {
+		applog.GetLogger().WithError(err).Warn("轮询斗鱼登录状态失败")
+		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
+			ErrNo:  http.StatusInternalServerError,
+			ErrMsg: "轮询斗鱼登录状态失败: " + err.Error(),
+		})
+		return
+	}
+
+	if result.State == dy.QRStateSuccess {
+		newCfg, err := configs.UpdateWithRetry(func(c *configs.Config) error {
+			applyDouyuScanResult(c, result, time.Now())
+			return nil
+		}, 3, 10*time.Millisecond)
+		if err != nil {
+			// 手机端已经确认登录、票据已消耗，回 HTTP 500 会让前端只看到"查询连续失败"，
+			// 用户以为是网络问题而反复重扫。用独立状态把"保存失败"这个真相送到界面上。
+			applog.GetLogger().WithError(err).Error("斗鱼扫码登录成功但写入配置失败")
+			result.State = dy.QRStateSaveFailed
+			result.Msg = err.Error()
+			writeJSON(writer, commonResp{Data: result})
+			return
+		}
+		// 扫码已经拿到全新登录态，为"上一轮写盘失败"记的内存退避到此失去意义：
+		// 不退避就会让 keeper 在几小时后拿刚扫到的新鲜 cookie 再打一次 safeAuth。
+		clearRenewScheduleOverride()
+		// 同理复位进程内的提醒去重标记：用户按提示重扫成功后，若还是这张票据又出了同样的问题，
+		// 必须还能再提醒一次，否则"我扫过了却又断了"将彻底无声。
+		noteRenewHealthy()
+		applyCookiesToLives(r.Context(), newCfg, dy.CookieHost)
+		applog.GetLogger().Infof("斗鱼扫码登录成功: uid=%s nickname=%s cookieLength=%d gotLTP0=%t", result.UserID, result.Nickname, len(result.Cookie), result.LTP0 != "")
+	}
+
+	// 不回传原始 cookie 内容，前端需要时可经 /api/cookies 查看；
+	// LTP0/dy_did 是 passport 域长期凭证，绝不能下发给前端，仅留在后端配置中用于续期。
+	result.Cookie = ""
+	result.LTP0 = ""
+	result.DyDid = ""
+	writeJSON(writer, commonResp{Data: result})
+}
+
+// douyuAuthStatus 斗鱼登录态自动续期的前端可见状态。
+// 只暴露状态与时间点，绝不回传 LTP0/dy_did/cookie 原文。
+type douyuAuthStatus struct {
+	LoggedIn      bool  `json:"logged_in"`       // 登录态是否可用（有 acf_uid，且续期链路没有长期停摆）
+	HasLTP0       bool  `json:"has_ltp0"`        // 是否已绑定扫码引导的长期凭证
+	NeedRescan    bool  `json:"need_rescan"`     // 自动续期是否已判定凭证失效、需重新扫码
+	NextRefreshAt int64 `json:"next_refresh_at"` // 下次自动续期的 Unix 秒；0 表示尚未排期
+}
+
+// getDouyuAuthStatus 供 Web 界面展示斗鱼 cookie 自动续期健康状况（续期失败提醒等）
+func getDouyuAuthStatus(writer http.ResponseWriter, r *http.Request) {
+	cfg := configs.GetCurrentConfig()
+	if cfg == nil {
+		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
+			ErrNo:  http.StatusInternalServerError,
+			ErrMsg: "配置尚未加载",
+		})
+		return
+	}
+	auth := cfg.DouyuAuth
+	loggedIn := douyuCookieUid(cfg.Cookies[dy.CookieHost]) != ""
+	// cookie 里有 acf_uid 只代表"曾经登录过"，不代表现在还在有效期内（主站 cookie 约 6 天）。
+	// 判据与录制侧共用 dy.LoginCookieKnownExpired：界面说"未登录"和录制端"不再发这份 cookie"
+	// 必须同口径，两处各留一份阈值迟早会漂移（表现为界面绿着却一直在匿名录制，或反过来
+	// 界面报未登录而实际还能用）。没有 LTP0（手填 cookie、历史配置）时没有任何过期证据，不据此判未登录。
+	if loggedIn && dy.LoginCookieKnownExpired(auth.LTP0, auth.LastRenewSuccessAt, time.Now()) {
+		loggedIn = false
+	}
+	writeJSON(writer, commonResp{Data: douyuAuthStatus{
+		LoggedIn:      loggedIn,
+		HasLTP0:       auth.LTP0 != "",
+		NeedRescan:    auth.NeedRescan,
+		NextRefreshAt: effectiveNextRefreshAt(cfg), // 内存退避也要计入，否则界面显示的续期时间比实际早
+	}})
 }
 
 // startRecordDirect 直接启动录制（绕过 Listener，适用于 NotifyOnly 房间）

@@ -178,8 +178,11 @@ const analyzeConfig = (config: any) => {
     }
   }
 
+  // 烧录仅消费 ASS；仅配置 XML 时后端会跳过烧录并透传源视频
+  const effectiveBurn = burn && hasAss;
+
   // 烧录
-  if (burn) {
+  if (effectiveBurn) {
     files['video.mkv'] = { ext: '.mkv', desc: '烧录后视频', status: 'kept' };
     if (burnDelSource) {
       const target = convert ? 'video.mp4' : 'video.flv';
@@ -221,7 +224,7 @@ const analyzeConfig = (config: any) => {
   // after_process 模式：上传最终文件
   if (isAfterProcess && upload) {
     // 上传最终产物
-    if (burn) {
+    if (effectiveBurn) {
       files['video.mkv'].status = 'uploaded';
       // 源视频已在烧录阶段标记为 uploaded（burnDelSource=false 时）
     } else if (convert) {

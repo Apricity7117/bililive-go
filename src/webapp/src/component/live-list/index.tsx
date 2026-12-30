@@ -1,6 +1,6 @@
 import React from "react";
-import { Button, Divider, Table, Tag, Tabs, Row, Col, Tooltip, message, List, Typography, Switch, Space, Popconfirm, Select, Spin } from 'antd';
-import { EditOutlined, SyncOutlined, CloudSyncOutlined, ReloadOutlined, SwapOutlined, CheckCircleOutlined, ExclamationCircleOutlined, CommentOutlined } from '@ant-design/icons';
+import { Alert, Button, Divider, Table, Tag, Tabs, Row, Col, Tooltip, message, List, Typography, Switch, Space, Popconfirm, Select, Spin } from 'antd';
+import { EditOutlined, SyncOutlined, CloudSyncOutlined, ReloadOutlined, SwapOutlined, CheckCircleOutlined, ExclamationCircleOutlined, CommentOutlined, PushpinOutlined, PushpinFilled } from '@ant-design/icons';
 import PopDialog from '../pop-dialog/index';
 import BatchAddRoomDialog from '../batch-add-room-dialog/index';
 import LogPanel from '../log-panel/index';
@@ -10,11 +10,14 @@ import API from '../../utils/api';
 import { subscribeSSE, unsubscribeSSE, SSEMessage } from '../../utils/sse';
 import { isListSSEEnabled, setListSSEEnabled, getPollIntervalMs } from '../../utils/settings';
 import './live-list.css';
-import type { ColumnsType } from 'antd/es/table';
+import type { ColumnsType, TableProps } from 'antd/es/table';
 import { useNavigate, NavigateFunction } from "react-router-dom";
 import EditCookieDialog from "../edit-cookie/index";
 import { RoomConfigForm } from "../config-info";
 import { StreamAttributes } from '../../types/stream';
+import { comparePinnedForTable, TableSortOrder } from './pinning';
+import { compareRunStatus, FilterInfo, loadFilterInfo, loadSortInfo, savePreference, SortInfo, statusTags } from './table';
+import { formatForceRefreshError } from './refresh-error';
 
 const api = new API();
 const { Text } = Typography;
@@ -36,6 +39,17 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
     component
 }) => {
     const [filterAttrs, setFilterAttrs] = React.useState<StreamAttributes>({});
+    const [refreshing, setRefreshing] = React.useState(false);
+    const isDouyin = detail.platform_key === 'douyin';
+    const refreshStreams = async () => {
+        setRefreshing(true);
+        try {
+            await component.loadRoomDetail(liveId, true);
+            setFilterAttrs({});
+        } finally {
+            setRefreshing(false);
+        }
+    };
 
     // 提取所有属性的 key
     const allKeys = React.useMemo(() => {
@@ -46,8 +60,24 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
         availableStreamAttributes.forEach((combo: any) => {
             Object.keys(combo).forEach((key: string) => keysSet.add(key));
         });
+        if (isDouyin) {
+            return ['画质', 'format_name', 'codec', 'index'].filter(key => keysSet.has(key));
+        }
         return Array.from(keysSet);
-    }, [availableStreamAttributes]);
+    }, [availableStreamAttributes, isDouyin]);
+
+    const attributeLabel = (key: string) => {
+        if (!isDouyin) return key;
+        if (key === 'format_name') return '格式';
+        if (key === 'codec') return '编码';
+        if (key === 'index') return '线路';
+        return key;
+    };
+
+    const qualityLabel = (quality: string, name?: string) => {
+        if (!isDouyin) return quality || '未知';
+        return name && name !== quality ? `${name}（${quality}）` : quality || '默认流';
+    };
 
     // 根据当前过滤条件，计算指定属性的有效值
     const getValidValues = (key: string): string[] => {
@@ -55,7 +85,7 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
         const compatible = availableStreamAttributes.filter((combo: any) => {
             return Object.entries(filterAttrs).every(([k, v]) => {
                 if (k === key) return true;
-                return combo[k] === undefined || combo[k] === v;
+                return combo[k] === v || (!isDouyin && combo[k] === undefined);
             });
         });
         const values = new Set<string>();
@@ -142,7 +172,7 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                                 {isCurrentStream ? <CheckCircleOutlined /> : null} #{index + 1}
                             </Tag>
                             <Tag color="purple">
-                                {stream.quality || '未知'}
+                                {qualityLabel(stream.quality, stream.description)}
                             </Tag>
                             {/* 从 attributes_for_stream_select 渲染所有属性 */}
                             {stream.attributes_for_stream_select && Object.entries(stream.attributes_for_stream_select).map(([key, value]: [string, any]) => {
@@ -161,19 +191,26 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                                 }
                                 return (
                                     <Tag key={key} color={color}>
-                                        {key === 'codec' || key === 'format_name' ? value.toUpperCase() : `${key}: ${value}`}
+                                        {key === 'codec' || key === 'format_name' ? value.toUpperCase() : `${attributeLabel(key)}: ${value}`}
                                     </Tag>
                                 );
                             })}
                         </Space>
-                        {/* 第二行：如果有 description，单独显示 */}
-                        {stream.description && stream.description !== stream.quality && (
+                        {/* 区分平台标称参数与录制时探测到的实际参数 */}
+                        {isDouyin && (stream.width > 0 || stream.bitrate > 0 || stream.frame_rate > 0) && (
+                            <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
+                                标称 {[stream.width > 0 && stream.height > 0 && `${stream.width}×${stream.height}`,
+                                    stream.bitrate > 0 && `${stream.bitrate} kb/s`,
+                                    stream.frame_rate > 0 && `${stream.frame_rate} fps`].filter(Boolean).join(' · ')}
+                            </Text>
+                        )}
+                        {!isDouyin && stream.description && stream.description !== stream.quality && (
                             <div style={{ marginTop: 4, fontSize: 12, color: '#666', paddingLeft: 8 }}>
                                 <span style={{ fontStyle: 'italic' }}>ℹ️ {stream.description}</span>
                             </div>
                         )}
                     </div>
-                    {!isCurrentStream && (
+                    {!isCurrentStream && (!isDouyin || stream.quality) && (
                         (detail.recording || detail.recording_preparing) ? (
                             <Popconfirm
                                 title="切换录制流"
@@ -224,6 +261,21 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
 
     return (
         <>
+            {isDouyin && (
+                <Space direction="vertical" style={{ marginBottom: 12 }}>
+                    {detail.status && (
+                        <Button size="small" icon={<ReloadOutlined />} loading={refreshing} onClick={refreshStreams}>
+                            {availableStreams.length ? '刷新可用流' : '获取可用流'}
+                        </Button>
+                    )}
+                    {availableStreams.some(stream => !stream.quality) && (
+                        <Text type="secondary">当前工具只返回默认流。请在工具管理中更新 biliLive-tools，或取消固定旧版。</Text>
+                    )}
+                    {availableStreams.some(stream => stream.quality === 'real_origin') && (
+                        <Text type="secondary">默认优先真原画。两档标称分辨率都已知且原画像素更多时，自动选择原画。真原画不可用时优先回退到原画 FLV。实际分辨率以录制探测为准。</Text>
+                    )}
+                </Space>
+            )}
             {/* 属性过滤器 */}
             {allKeys.length > 0 && (
                 <div style={{
@@ -241,8 +293,9 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                             const validValues = getValidValues(key);
                             return (
                                 <Space key={key} style={{ width: '100%' }}>
-                                    <label style={{ minWidth: '80px' }}>{key}:</label>
+                                    <label style={{ minWidth: '80px' }}>{attributeLabel(key)}</label>
                                     <Select
+                                        aria-label={attributeLabel(key)}
                                         value={filterAttrs[key]}
                                         onChange={(v) => handleAttrChange(key, v)}
                                         placeholder="不限制"
@@ -250,7 +303,11 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                                         style={{ flex: 1, minWidth: '150px' }}
                                     >
                                         {validValues.map((v: string) => (
-                                            <Select.Option key={v} value={v}>{v}</Select.Option>
+                                            <Select.Option key={v} value={v}>
+                                                {isDouyin && key === '画质'
+                                                    ? qualityLabel(v, availableStreams.find(s => s.quality === v)?.description)
+                                                    : v}
+                                            </Select.Option>
                                         ))}
                                     </Select>
                                     <span style={{ color: '#999', fontSize: '12px' }}>
@@ -273,12 +330,14 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
             )}
 
             {/* 过滤后的流列表 */}
-            <List
-                size="small"
-                dataSource={filteredStreams}
-                split={false}
-                renderItem={renderStreamItem}
-            />
+            {availableStreams.length > 0 && (
+                <List
+                    size="small"
+                    dataSource={filteredStreams}
+                    split={false}
+                    renderItem={renderStreamItem}
+                />
+            )}
         </>
     );
 };
@@ -314,9 +373,11 @@ interface IState {
     refreshStatus: { [key: string]: RefreshStatus }, // 刷新状态
     listSSESubscription: string | null, // 列表级别的SSE订阅ID
     enableListSSE: boolean, // 是否启用列表级别SSE（从localStorage读取）
-    sortedInfo: { columnKey: string | null; order: 'ascend' | 'descend' | null }, // 表格排序状态
+    sortedInfo: SortInfo,
+    filteredInfo: FilterInfo,
     danmakuMessages: { [key: string]: DanmakuMessage[] }, // roomId -> 弹幕消息列表
     expandedActiveTabs: { [key: string]: string }, // roomId -> 当前激活的 tab key
+    douyuNeedRescan: boolean, // 斗鱼 cookie 自动续期已失败，需重新扫码
 }
 
 interface ItemData {
@@ -331,6 +392,7 @@ interface ItemData {
     notifyOnly: boolean
     isLive: boolean
     isRecording: boolean
+    pinned: boolean
 }
 interface CookieItemData {
     Platform_cn_name: string,
@@ -342,6 +404,45 @@ interface Room {
     roomName: string;
     url: string;
     lastError?: string;
+}
+
+type LiveTableProps = TableProps<ItemData> & Pick<IState, 'sortedInfo' | 'filteredInfo'>;
+
+function LiveTable({ columns, dataSource, sortedInfo, filteredInfo, onChange, ...props }: LiveTableProps) {
+    // Ant Design 在列配置变化时会重置未确认的勾选。菜单打开期间固定平台选项，行数据照常刷新。
+    const [openAddresses, setOpenAddresses] = React.useState<string[] | null>(null);
+    const addresses = React.useMemo(() => openAddresses ?? Array.from(new Set(dataSource?.map(item => item.address))),
+        [openAddresses, dataSource]);
+    const tableColumns = React.useMemo(() => columns?.map(column => {
+        const sortOrder = column.key === sortedInfo.columnKey ? sortedInfo.order : null;
+        const filterDropdownProps = {
+            onOpenChange: (open: boolean) => setOpenAddresses(open ? addresses : null),
+        };
+        if (column.key === 'address') {
+            return {
+                ...column,
+                sortOrder,
+                filterDropdownProps,
+                filters: addresses.length ? addresses.map(text => ({ text, value: text })) : undefined,
+                filteredValue: filteredInfo.address?.filter(address => addresses.includes(address)) ?? null,
+            };
+        }
+        if (column.key === 'tags') {
+            return { ...column, sortOrder, filterDropdownProps, filteredValue: filteredInfo.tags };
+        }
+        return column.sorter ? { ...column, sortOrder } : column;
+    }), [columns, addresses, sortedInfo, filteredInfo]);
+
+    const handleChange: TableProps<ItemData>['onChange'] = (pagination, filters, sorter, extra) => {
+        // 表格只回传菜单里存在的平台。保留暂时缺席的选择，显式重置时的 null 则原样传递。
+        if (extra.action === 'filter' && filters.address && filteredInfo.address) {
+            const missing = filteredInfo.address.filter(address => !addresses.includes(address));
+            filters = { ...filters, address: [...filters.address, ...missing] };
+        }
+        onChange?.(pagination, filters, sorter, extra);
+    };
+
+    return <Table {...props} columns={tableColumns} dataSource={dataSource} onChange={handleChange} />;
 }
 
 class LiveList extends React.Component<Props, IState> {
@@ -393,16 +494,9 @@ class LiveList extends React.Component<Props, IState> {
                 })}
             </span>
         ),
-        sorter: (a: ItemData, b: ItemData) => {
-            // 录制中 > 录制准备中 > 其他
-            const getRecordingPriority = (tags: string[]) => {
-                if (tags.includes('录制中')) return 2;
-                if (tags.includes('录制准备中')) return 1;
-                return 0;
-            };
-            return getRecordingPriority(a.tags) - getRecordingPriority(b.tags);
-        },
-        defaultSortOrder: 'descend',
+        sorter: (a, b, sortOrder) => comparePinnedForTable(a, b, sortOrder, () => compareRunStatus(a.tags, b.tags)),
+        filters: statusTags.map(text => ({ text, value: text })),
+        onFilter: (value, record) => record.tags.includes(String(value)),
     };
 
     runAction: ColumnsType<ItemData>[number] = {
@@ -411,6 +505,17 @@ class LiveList extends React.Component<Props, IState> {
         dataIndex: 'listening',
         render: (listening: boolean, data: ItemData) => (
             <span onClick={(e) => e.stopPropagation()}>
+                <Tooltip title={data.pinned ? "取消后该直播间将恢复普通排序" : "将该直播间固定在列表顶部"}>
+                    <Button
+                        type="link"
+                        size="small"
+                        icon={data.pinned ? <PushpinFilled /> : <PushpinOutlined />}
+                        onClick={() => this.toggleRoomPinned(data)}
+                    >
+                        {data.pinned ? "取消置顶" : "置顶"}
+                    </Button>
+                </Tooltip>
+                <Divider type="vertical" />
                 <PopDialog
                     title={listening ? "确定停止监控？" : "确定开启监控？"}
                     onConfirm={(e) => {
@@ -516,10 +621,19 @@ class LiveList extends React.Component<Props, IState> {
             title: '主播名称',
             dataIndex: 'name',
             key: 'name',
-            sorter: (a: ItemData, b: ItemData) => {
-                return a.name.localeCompare(b.name);
+            sorter: (a: ItemData, b: ItemData, sortOrder?: TableSortOrder) => {
+                return comparePinnedForTable(a, b, sortOrder, () => a.name.localeCompare(b.name));
             },
-            render: (name: string) => <span>{name}</span>
+            render: (name: string, data: ItemData) => (
+                <span>
+                    {data.pinned && (
+                        <Tooltip title="已置顶">
+                            <PushpinFilled style={{ color: '#faad14', marginRight: 6 }} />
+                        </Tooltip>
+                    )}
+                    {name}
+                </span>
+            )
         },
         {
             title: '别名',
@@ -528,8 +642,8 @@ class LiveList extends React.Component<Props, IState> {
             // 限宽 + 省略，避免超长别名把其他列挤压变形；全文由 Tooltip 展示
             width: 160,
             ellipsis: true,
-            sorter: (a: ItemData, b: ItemData) => {
-                return a.nickName.localeCompare(b.nickName);
+            sorter: (a: ItemData, b: ItemData, sortOrder?: TableSortOrder) => {
+                return comparePinnedForTable(a, b, sortOrder, () => a.nickName.localeCompare(b.nickName));
             },
             render: (nickName: string, data: ItemData) => (
                 <span
@@ -570,8 +684,9 @@ class LiveList extends React.Component<Props, IState> {
             title: '直播平台',
             dataIndex: 'address',
             key: 'address',
-            sorter: (a: ItemData, b: ItemData) => {
-                return a.address.localeCompare(b.address);
+            onFilter: (value, record) => record.address === value,
+            sorter: (a: ItemData, b: ItemData, sortOrder?: TableSortOrder) => {
+                return comparePinnedForTable(a, b, sortOrder, () => a.address.localeCompare(b.address));
             },
             render: (address: string) => <span>{address}</span>
         },
@@ -586,6 +701,11 @@ class LiveList extends React.Component<Props, IState> {
             key: 'name',
             render: (name: string, data: ItemData) => (
                 <span>
+                    {data.pinned && (
+                        <Tooltip title="已置顶">
+                            <PushpinFilled style={{ color: '#faad14', marginRight: 6 }} />
+                        </Tooltip>
+                    )}
                     <a href={data.room.url} rel="noopener noreferrer" target="_blank" onClick={(e) => e.stopPropagation()}>{name}</a>
                     {data.room.lastError && (
                         <Tooltip title={data.room.lastError}>
@@ -603,7 +723,19 @@ class LiveList extends React.Component<Props, IState> {
             title: '直播平台',
             dataIndex: 'livename',
             key: 'livename',
-            render: (name: string, data: CookieItemData) => data.Platform_cn_name + '(' + data.Host + ')'
+            render: (name: string, data: CookieItemData) => {
+                const isDouyu = data.Host === 'www.douyu.com' || data.Host === 'douyu.com';
+                return (
+                    <span>
+                        {data.Platform_cn_name + '(' + data.Host + ')'}
+                        {isDouyu && this.state.douyuNeedRescan && (
+                            <Tooltip title="斗鱼登录 Cookie 自动续期已失败（长期凭证失效），录制将退回匿名录制，请点击右侧按钮重新扫码登录">
+                                <Tag color="red" style={{ marginLeft: 8 }}>需重新扫码</Tag>
+                            </Tooltip>
+                        )}
+                    </span>
+                );
+            }
         }, {
             title: 'Cookie',
             dataIndex: 'Cookie',
@@ -630,16 +762,6 @@ class LiveList extends React.Component<Props, IState> {
 
     constructor(props: Props) {
         super(props);
-        // 从 localStorage 加载排序状态
-        let savedSortedInfo = { columnKey: null as string | null, order: null as 'ascend' | 'descend' | null };
-        try {
-            const saved = localStorage.getItem('liveListSortedInfo');
-            if (saved) {
-                savedSortedInfo = JSON.parse(saved);
-            }
-        } catch (e) {
-            console.error('加载排序状态失败:', e);
-        }
         this.state = {
             list: [],
             cookieList: [],
@@ -655,9 +777,11 @@ class LiveList extends React.Component<Props, IState> {
             refreshStatus: {},
             listSSESubscription: null,
             enableListSSE: isListSSEEnabled(),
-            sortedInfo: savedSortedInfo,
+            sortedInfo: loadSortInfo(),
+            filteredInfo: loadFilterInfo(),
             danmakuMessages: {},
             expandedActiveTabs: {},
+            douyuNeedRescan: false,
         }
     }
 
@@ -856,10 +980,40 @@ class LiveList extends React.Component<Props, IState> {
 
             // 旧的频率限制信息处理逻辑（兼容性保留）
             const rateLimitInfo = updateData;
+            const rateLimitEnabled = rateLimitInfo?.enabled
+                ?? currentDetail?.platform_rate_limit_enabled
+                ?? true;
             const updatedDetail = {
                 ...currentDetail,
-                rate_limit_info: rateLimitInfo
+                platform_rate_limit_enabled: rateLimitEnabled,
+                platform_rate_limit: rateLimitEnabled ? currentDetail?.platform_rate_limit : 0,
+                rate_limit_info: {
+                    ...rateLimitInfo,
+                    enabled: rateLimitEnabled
+                }
             };
+
+            if (!rateLimitEnabled) {
+                return {
+                    ...prevState,
+                    expandedDetails: {
+                        ...prevState.expandedDetails,
+                        [roomId]: updatedDetail
+                    },
+                    countdownTimers: {
+                        ...prevState.countdownTimers,
+                        [roomId]: 0
+                    },
+                    lastUpdateTimes: {
+                        ...prevState.lastUpdateTimes,
+                        [roomId]: Date.now()
+                    },
+                    refreshStatus: {
+                        ...prevState.refreshStatus,
+                        [roomId]: 'idle'
+                    }
+                };
+            }
 
             const nextRequestInSec = Math.ceil(rateLimitInfo?.next_request_in_sec || 0);
             const minIntervalSec = rateLimitInfo?.min_interval_sec || currentDetail?.platform_rate_limit || 20;
@@ -978,6 +1132,22 @@ class LiveList extends React.Component<Props, IState> {
     }
 
     /**
+     * 切换直播间置顶状态。
+     * 置顶属于服务端房间配置，刷新页面或从其他浏览器访问时仍会保留。
+     */
+    toggleRoomPinned = async (data: ItemData) => {
+        const nextPinned = !data.pinned;
+        try {
+            await api.setRoomPinned(data.roomId, nextPinned);
+            message.success(nextPinned ? '直播间已置顶' : '已取消置顶');
+            this.requestListData();
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            message.error(`${nextPinned ? '置顶' : '取消置顶'}失败: ${reason}`);
+        }
+    }
+
+    /**
      * 加载列表数据
      */
     requestListData() {
@@ -1010,6 +1180,11 @@ class LiveList extends React.Component<Props, IState> {
                         tags.push('仅提醒')
                     }
 
+                    const roomErrors = [
+                        item.last_error,
+                        item.recording_error ? `录制错误：${item.recording_error}` : ''
+                    ].filter(Boolean);
+
                     return {
                         key: index + 1,
                         name: item.host_name || '',
@@ -1017,7 +1192,7 @@ class LiveList extends React.Component<Props, IState> {
                         room: {
                             roomName: item.room_name,
                             url: item.live_url,
-                            lastError: item.last_error
+                            lastError: roomErrors.join(' | ') || undefined
                         },
                         address: item.platform_cn_name,
                         tags,
@@ -1026,37 +1201,46 @@ class LiveList extends React.Component<Props, IState> {
                         notifyOnly: item.notify_only || false,
                         isLive: item.status || false,
                         isRecording: (item.recording || item.recording_preparing) || false,
+                        pinned: item.pinned || false,
                     };
                 });
             })
             .then((data: ItemData[]) => {
                 const oldListLength = this.state.list.length;
-                this.setState({
-                    list: data
-                }, () => {
+                const target = this.pendingRoomId ? data.find(item => item.roomId === this.pendingRoomId) : undefined;
+                this.pendingRoomId = null;
+                this.setState(prev => ({
+                    list: data,
+                    // 从配置页跳转时临时取消会隐藏目标房间的筛选，不改写保存的偏好。
+                    filteredInfo: target ? {
+                        tags: target.tags.some(tag => prev.filteredInfo.tags?.includes(tag)) ? prev.filteredInfo.tags : null,
+                        address: prev.window.screen.width <= 768 || prev.filteredInfo.address?.includes(target.address)
+                            ? prev.filteredInfo.address : null,
+                    } : prev.filteredInfo,
+                }), () => {
                     // 如果列表大小发生变化，重新评估SSE订阅策略
                     if (oldListLength !== data.length) {
                         this.updateListSSESubscription();
                     }
 
                     // 处理深度链接自动展开
-                    if (this.pendingRoomId) {
-                        const targetRoom = data.find(item => item.roomId === this.pendingRoomId);
-                        if (targetRoom) {
-                            if (!this.state.expandedRowKeys.includes(this.pendingRoomId)) {
-                                this.toggleExpandRow(this.pendingRoomId);
-                            }
-                            // 滚动到该行
-                            setTimeout(() => {
-                                const element = document.getElementById(`row-live-${this.pendingRoomId}`);
-                                if (element) {
-                                    element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                                    element.classList.add('highlight-row'); // 可以添加 CSS 动画
-                                }
-                            }, 500);
+                    if (target) {
+                        // 房间定位只执行一次，刷新时恢复用户保存的筛选。
+                        const params = new URLSearchParams(window.location.hash.split('?')[1]);
+                        if (params.get('room') === target.roomId) {
+                            params.delete('room');
+                            this.props.navigate({ search: params.toString() }, { replace: true });
                         }
-                        // 清除 pending，避免后续刷新重复操作
-                        this.pendingRoomId = null;
+                        if (!this.state.expandedRowKeys.includes(target.roomId)) {
+                            this.toggleExpandRow(target.roomId);
+                        }
+                        setTimeout(() => {
+                            const element = document.getElementById(`row-live-${target.roomId}`);
+                            if (element) {
+                                element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                element.classList.add('highlight-row');
+                            }
+                        }, 500);
                     }
                 });
             })
@@ -1067,12 +1251,20 @@ class LiveList extends React.Component<Props, IState> {
 
     requestCookieData() {
         api.getCookieList()
-            .then(function (rsp: any) {
-                return rsp
-            }).then((data: CookieItemData[]) => {
-                this.setState({
-                    cookieList: data
-                });
+            .then((data: any) => {
+                this.setState({ cookieList: Array.isArray(data) ? data : [] });
+            })
+            .catch(err => {
+                // 与 requestListData 不同，这里原先没有 catch：网络异常时是未处理的 Promise rejection
+                console.error(`加载 Cookie 列表失败:\n${err}`);
+            })
+        // 顺带拉取斗鱼自动续期状态，续期失败时在列表上给出可见提醒
+        api.getDouyuAuthStatus()
+            .then((res: any) => {
+                this.setState({ douyuNeedRescan: !!(res && res.err_no === 0 && res.data && res.data.need_rescan) });
+            })
+            .catch(() => {
+                // 旧后端无此接口时忽略，不影响 cookie 列表本身
             })
     }
 
@@ -1087,35 +1279,24 @@ class LiveList extends React.Component<Props, IState> {
         }
     }
 
-    // 处理表格排序变化
-    handleTableChange = (pagination: any, filters: any, sorter: any) => {
-        const sortedInfo = {
-            columnKey: sorter.columnKey || null,
-            order: sorter.order || null,
-        };
-        this.setState({ sortedInfo });
-        // 保存到 localStorage
-        try {
-            localStorage.setItem('liveListSortedInfo', JSON.stringify(sortedInfo));
-        } catch (e) {
-            console.error('保存排序状态失败:', e);
+    handleTableChange: TableProps<ItemData>['onChange'] = (_, filters, sorter, { action }) => {
+        if (action === 'sort') {
+            const active = Array.isArray(sorter) ? sorter[0] : sorter;
+            const sortedInfo = {
+                columnKey: active?.columnKey?.toString() ?? null,
+                order: active?.order ?? null,
+            };
+            this.setState({ sortedInfo });
+            savePreference('liveListSortedInfo', sortedInfo);
+        } else if (action === 'filter') {
+            const filteredInfo = {
+                tags: filters.tags?.map(String) ?? null,
+                // 窄屏没有平台列，修改状态筛选时保留桌面端的选择。
+                address: 'address' in filters ? filters.address?.map(String) ?? null : this.state.filteredInfo.address,
+            };
+            this.setState({ filteredInfo });
+            savePreference('liveListFilteredInfo', filteredInfo);
         }
-    };
-
-    // 获取带有动态排序状态的列配置
-    getColumnsWithSort = (columns: ColumnsType<ItemData>): ColumnsType<ItemData> => {
-        const { sortedInfo } = this.state;
-        return columns.map(col => {
-            // 如果列有 key 且匹配当前排序列，则设置 sortOrder
-            if (col.key && col.key === sortedInfo.columnKey) {
-                return { ...col, sortOrder: sortedInfo.order };
-            }
-            // 其他列清除排序状态（如果有 defaultSortOrder，也需要覆盖）
-            if ('sortOrder' in col || 'defaultSortOrder' in col) {
-                return { ...col, sortOrder: col.key === sortedInfo.columnKey ? sortedInfo.order : undefined };
-            }
-            return col;
-        });
     };
 
     toggleExpandRow = (roomId: string) => {
@@ -1248,7 +1429,7 @@ class LiveList extends React.Component<Props, IState> {
             case 'danmaku':
                 // 只在"实时弹幕"Tab 激活时累积消息
                 if (this.state.expandedActiveTabs[roomId] === 'danmaku' &&
-                    message.data && message.data.type && message.data.username && message.data.timestamp) {
+                    message.data && message.data.type && message.data.timestamp) {
                     // 写入缓冲区，不立即 setState
                     if (!this.danmakuBuffer[roomId]) {
                         this.danmakuBuffer[roomId] = [];
@@ -1283,13 +1464,16 @@ class LiveList extends React.Component<Props, IState> {
         });
     }
 
-    loadRoomDetail = (roomId: string) => {
-        api.getLiveDetail(roomId)
+    loadRoomDetail = (roomId: string, refreshStreams = false) => {
+        return api.getLiveDetail(roomId, refreshStreams)
             .then((detail: any) => {
                 this.setState(prevState => {
                     // 优先使用 scheduler_status 来确定刷新状态
                     const schedulerStatus = detail.scheduler_status;
                     const rateLimitInfo = detail.rate_limit_info;
+                    const rateLimitEnabled = detail.platform_rate_limit_enabled
+                        ?? rateLimitInfo?.enabled
+                        ?? true;
 
                     let initialCountdown = 0;
                     let initialStatus: RefreshStatus = 'idle';
@@ -1304,14 +1488,14 @@ class LiveList extends React.Component<Props, IState> {
                             // 有下次请求计划
                             initialCountdown = Math.ceil(schedulerStatus.seconds_until_next_request);
                             // 检查是否在等待平台限制
-                            if (rateLimitInfo?.next_request_in_sec > 0) {
+                            if (rateLimitEnabled && rateLimitInfo?.next_request_in_sec > 0) {
                                 initialStatus = 'waiting_rate_limit';
                             } else {
                                 initialStatus = 'waiting_interval';
                             }
                         } else if (schedulerStatus.seconds_until_next_request === 0) {
                             // 即将发送请求或正在等待平台限制
-                            if (rateLimitInfo?.next_request_in_sec > 0) {
+                            if (rateLimitEnabled && rateLimitInfo?.next_request_in_sec > 0) {
                                 initialCountdown = Math.ceil(rateLimitInfo.next_request_in_sec);
                                 initialStatus = 'waiting_rate_limit';
                             } else {
@@ -1325,19 +1509,24 @@ class LiveList extends React.Component<Props, IState> {
                         }
                     } else {
                         // 回退到旧逻辑（兼容性）
-                        const nextRequestInSec = Math.ceil(rateLimitInfo?.next_request_in_sec || 0);
-                        const minIntervalSec = rateLimitInfo?.min_interval_sec || detail.platform_rate_limit || 20;
-                        const waitedSec = Math.round(rateLimitInfo?.waited_seconds || 0);
-
-                        if (nextRequestInSec > 0) {
-                            initialCountdown = nextRequestInSec;
-                            initialStatus = 'waiting_rate_limit';
-                        } else if (waitedSec < minIntervalSec) {
-                            initialCountdown = minIntervalSec - waitedSec;
-                            initialStatus = 'waiting_interval';
-                        } else {
+                        if (!rateLimitEnabled) {
                             initialCountdown = 0;
                             initialStatus = 'idle';
+                        } else {
+                            const nextRequestInSec = Math.ceil(rateLimitInfo?.next_request_in_sec || 0);
+                            const minIntervalSec = rateLimitInfo?.min_interval_sec || detail.platform_rate_limit || 20;
+                            const waitedSec = Math.round(rateLimitInfo?.waited_seconds || 0);
+
+                            if (nextRequestInSec > 0) {
+                                initialCountdown = nextRequestInSec;
+                                initialStatus = 'waiting_rate_limit';
+                            } else if (waitedSec < minIntervalSec) {
+                                initialCountdown = minIntervalSec - waitedSec;
+                                initialStatus = 'waiting_interval';
+                            } else {
+                                initialCountdown = 0;
+                                initialStatus = 'idle';
+                            }
                         }
                     }
 
@@ -1483,6 +1672,9 @@ class LiveList extends React.Component<Props, IState> {
         const countdown = countdownTimers[record.roomId] ?? 0;
         const status = refreshStatus[record.roomId] ?? 'idle';
         const liveId = record.roomId;
+        const platformRateLimitEnabled = detail?.platform_rate_limit_enabled
+            ?? detail?.rate_limit_info?.enabled
+            ?? true;
         // 保存 this 引用供嵌套函数使用
         const component = this;
 
@@ -1556,13 +1748,13 @@ class LiveList extends React.Component<Props, IState> {
                 }));
 
                 try {
-                    const result = await api.forceRefreshLive(liveId) as { success?: boolean; message?: string };
+                    const result = await api.forceRefreshLive(liveId) as { success?: boolean; message?: string; err_msg?: string };
                     if (result.success) {
                         message.success('强制刷新成功');
                         // 重新加载详细信息（会更新倒计时和状态）
                         component.loadRoomDetail(liveId);
                     } else {
-                        message.error(result.message || '强制刷新失败');
+                        message.error(formatForceRefreshError(result));
                         // 恢复状态
                         component.setState(prevState => ({
                             refreshStatus: {
@@ -1572,7 +1764,7 @@ class LiveList extends React.Component<Props, IState> {
                         }));
                     }
                 } catch (error) {
-                    message.error('强制刷新失败');
+                    message.error(formatForceRefreshError(error));
                     // 恢复状态
                     component.setState(prevState => ({
                         refreshStatus: {
@@ -1600,6 +1792,15 @@ class LiveList extends React.Component<Props, IState> {
                                         {detail.recording ? '录制中' : detail.recording_preparing ? '录制准备中' : '未录制'}
                                     </Tag>
                                 </div>
+                                {detail.recorder_status?.recording_error && (
+                                    <Alert
+                                        message="录制启动失败"
+                                        description={detail.recorder_status.recording_error}
+                                        type="error"
+                                        showIcon
+                                        style={{ margin: '8px 12px' }}
+                                    />
+                                )}
                                 {/* 当前录制画质信息 */}
                                 {detail.recording && detail.recorder_status?.stream_quality && (
                                     <div style={configRowStyle}>
@@ -1837,7 +2038,27 @@ class LiveList extends React.Component<Props, IState> {
 
                             <Divider style={{ margin: '8px 0' }}>平台访问频率控制</Divider>
                             <div style={{ padding: '0 12px 8px' }}>
-                                {detail.rate_limit_info ? (
+                                {!platformRateLimitEnabled ? (
+                                    <div>
+                                        <Alert
+                                            message="平台级访问限流已暂时停用"
+                                            description="当前不会限制同平台请求的最小间隔或并发数；已保存的 min_access_interval_sec 配置暂不生效。"
+                                            type="warning"
+                                            showIcon
+                                        />
+                                        <div style={{ marginTop: 12, borderBottom: 'none' }}>
+                                            <Button
+                                                type="primary"
+                                                size="small"
+                                                onClick={handleForceRefresh}
+                                                loading={status === 'refreshing'}
+                                                icon={<ReloadOutlined />}
+                                            >
+                                                立即刷新
+                                            </Button>
+                                        </div>
+                                    </div>
+                                ) : detail.rate_limit_info ? (
                                     <div>
                                         <div style={configRowStyle}>
                                             <Tooltip
@@ -1928,12 +2149,12 @@ class LiveList extends React.Component<Props, IState> {
                             </div>
 
                             {/* 可用流列表 - 带过滤器 */}
-                            {detail.available_streams && detail.available_streams.length > 0 && (
+                            {(detail.available_streams?.length > 0 || (detail.platform_key === 'douyin' && detail.status)) && (
                                 <>
-                                    <Divider style={{ margin: '8px 0' }}>可用流列表 ({detail.available_streams.length})</Divider>
+                                    <Divider style={{ margin: '8px 0' }}>可用流列表 ({detail.available_streams?.length || 0})</Divider>
                                     <div style={{ padding: '0 12px 8px' }}>
                                         <StreamListWithFilter
-                                            availableStreams={detail.available_streams}
+                                            availableStreams={detail.available_streams || []}
                                             availableStreamAttributes={detail.available_stream_attributes}
                                             detail={detail}
                                             liveId={liveId}
@@ -2095,19 +2316,6 @@ class LiveList extends React.Component<Props, IState> {
     }
 
     render() {
-        const { list } = this.state;
-        this.columns.forEach((column: ColumnsType<ItemData>[number]) => {
-            if (column.key === 'address') {
-                // 直播平台去重数组
-                const addressList = Array.from(new Set(list.map(item => item.address)));
-                column.filters = addressList.map(text => ({ text, value: text }));
-                column.onFilter = (value: string | number | boolean, record: ItemData) => record.address === value;
-            }
-            if (column.key === 'tags') {
-                column.filters = ['初始化', '监控中', '录制中', '录制准备中', '仅提醒', '已停止'].map(text => ({ text, value: text }));
-                column.onFilter = (value: string | number | boolean, record: ItemData) => record.tags.includes(value as string);
-            }
-        })
         return (
             <div>
                 <Tabs defaultActiveKey="livelist" type="card" onChange={this.requestData}>
@@ -2118,6 +2326,8 @@ class LiveList extends React.Component<Props, IState> {
                             borderBottom: '1px solid #e8e8e8',
                             marginBottom: 16,
                             display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: '8px',
                             justifyContent: 'space-between',
                             alignItems: 'center'
                         }}>
@@ -2126,7 +2336,7 @@ class LiveList extends React.Component<Props, IState> {
                                 <span style={{ fontSize: '20px', fontWeight: 600, color: 'rgba(0,0,0,0.85)', marginRight: 12 }}>直播间列表</span>
                                 <span style={{ fontSize: '14px', color: 'rgba(0,0,0,0.45)' }}>Room List</span>
                             </div>
-                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
                                 <Tooltip title={this.state.enableListSSE
                                     ? "实时更新已启用：列表变化将自动同步"
                                     : "实时更新已禁用：需手动刷新页面查看变化"}>
@@ -2153,9 +2363,11 @@ class LiveList extends React.Component<Props, IState> {
                                 />
                             </div>
                         </div>
-                        <Table
+                        <LiveTable
                             className="item-pad"
-                            columns={this.getColumnsWithSort((this.state.window.screen.width > 768) ? this.columns : this.smallColumns)}
+                            columns={this.state.window.screen.width > 768 ? this.columns : this.smallColumns}
+                            sortedInfo={this.state.sortedInfo}
+                            filteredInfo={this.state.filteredInfo}
                             dataSource={this.state.list}
                             size={(this.state.window.screen.width > 768) ? "large" : "middle"}
                             pagination={false}
@@ -2175,6 +2387,7 @@ class LiveList extends React.Component<Props, IState> {
                                     }
                                 }
                             })}
+                            rowClassName={(record) => record.pinned ? 'pinned-live-row' : ''}
                             onChange={this.handleTableChange}
                         />
                     </Tabs.TabPane>
@@ -2185,6 +2398,8 @@ class LiveList extends React.Component<Props, IState> {
                             borderBottom: '1px solid #e8e8e8',
                             marginBottom: 16,
                             display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: '8px',
                             justifyContent: 'space-between',
                             alignItems: 'center'
                         }}>

@@ -15,9 +15,10 @@ import (
 // DouyinDanmakuRecorder 抖音弹幕录制器
 type DouyinDanmakuRecorder struct {
 	baseRecorder
-	roomID  string
-	cookies string
-	client  *douyin.DouyinClient
+	roomID   string
+	cookies  string
+	client   *douyin.DouyinClient
+	stopping bool
 
 	comboMu      sync.Mutex
 	pendingCombo map[string]*pendingDouyinGift
@@ -133,24 +134,44 @@ func (r *DouyinDanmakuRecorder) Start(ctx context.Context) error {
 		return err
 	}
 
+	r.stopping = false
+	r.stopDone = make(chan struct{})
 	r.running = true
 	r.logger.Info("抖音弹幕录制已启动")
 
 	return nil
 }
 
-// Stop 停止弹幕录制
+// Stop 停止弹幕录制；并发调用方均会等待连击刷出与弹幕文件关闭后再返回。
 func (r *DouyinDanmakuRecorder) Stop() {
+	r.mu.Lock()
+	if !r.running || r.stopping {
+		done := r.stopDone
+		r.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	r.stopping = true
 	c := r.client
+	r.client = nil
+	done := r.stopDone
+	r.mu.Unlock()
+
 	if c != nil {
 		c.Stop()
 	}
 	// 停止连接后先刷出尚未收到 RepeatEnd 的连击礼物，再关闭文件。
 	r.flushDouyinCombos()
 	w := r.stopBase()
-	r.client = nil
 	r.closeWriters(w)
-	r.logger.Infof("抖音弹幕录制已停止，共录制 %d 条弹幕，输出文件: %v", r.GetCount(), r.OutputFiles())
+	if done != nil {
+		close(done)
+	}
+	if r.logger != nil {
+		r.logger.Infof("抖音弹幕录制已停止，共录制 %d 条弹幕，输出文件: %v", r.GetCount(), r.OutputFiles())
+	}
 }
 
 // addDouyinGift 将抖音连击礼物按用户和礼物 ID 延迟合并为一条累计事件。

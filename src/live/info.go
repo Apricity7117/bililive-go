@@ -62,8 +62,11 @@ type Info struct {
 	CustomLiveId         string
 	AudioOnly            bool
 	NotifyOnly           bool // 仅开播提醒模式
+	Pinned               bool // 是否在直播间列表中置顶
 	// 最近一次 API 请求的错误信息（用于前端显示错误提示）
 	LastError string
+	// 当前阻止录制启动的永久性错误（例如 Windows 输出路径过长）
+	RecordingError string
 	// 可用流列表（最近一次获取的）
 	AvailableStreams []*AvailableStreamInfo
 	// 可用流更新时间
@@ -77,6 +80,7 @@ type InfoCookie struct {
 }
 
 func (i *Info) MarshalJSON() ([]byte, error) {
+	rawUrl := i.Live.GetRawUrl()
 	t := struct {
 		Id                        types.LiveID           `json:"id"`
 		LiveUrl                   string                 `json:"live_url"`
@@ -92,13 +96,15 @@ func (i *Info) MarshalJSON() ([]byte, error) {
 		LastStartTimeUnix         int64                  `json:"last_start_time_unix,omitempty"`
 		AudioOnly                 bool                   `json:"audio_only"`
 		NotifyOnly                bool                   `json:"notify_only"`
+		Pinned                    bool                   `json:"pinned"`
 		NickName                  string                 `json:"nick_name"`
 		LastError                 string                 `json:"last_error,omitempty"`
+		RecordingError            string                 `json:"recording_error,omitempty"`
 		AvailableStreams          []*AvailableStreamInfo `json:"available_streams,omitempty"`
 		AvailableStreamsUpdatedAt int64                  `json:"available_streams_updated_at,omitempty"`
 	}{
 		Id:                        i.Live.GetLiveId(),
-		LiveUrl:                   i.Live.GetRawUrl(),
+		LiveUrl:                   rawUrl,
 		PlatformCNName:            i.Live.GetPlatformCNName(),
 		HostName:                  i.HostName,
 		RoomName:                  i.RoomName,
@@ -109,8 +115,10 @@ func (i *Info) MarshalJSON() ([]byte, error) {
 		Initializing:              i.Initializing,
 		AudioOnly:                 i.AudioOnly,
 		NotifyOnly:                i.NotifyOnly,
-		NickName:                  i.resolveNickName(),
+		Pinned:                    i.Pinned,
+		NickName:                  i.resolveNickNameForUrl(rawUrl),
 		LastError:                 i.LastError,
+		RecordingError:            i.RecordingError,
 		AvailableStreams:          i.AvailableStreams,
 		AvailableStreamsUpdatedAt: i.AvailableStreamsUpdatedAt,
 	}
@@ -126,10 +134,17 @@ func (i *Info) MarshalJSON() ([]byte, error) {
 // 因此优先读配置；房间不在配置中（如临时房间）时退回选项快照。
 // MarshalJSON 是高频并发路径，必须用只读查找，不能触发索引缓存写入。
 func (i *Info) resolveNickName() string {
+	return i.resolveNickNameForUrl(i.Live.GetRawUrl())
+}
+
+func (i *Info) resolveNickNameForUrl(rawUrl string) string {
 	if cfg := configs.GetCurrentConfig(); cfg != nil {
-		if room, err := cfg.PeekLiveRoomByUrl(i.Live.GetRawUrl()); err == nil && room != nil {
+		if room, err := cfg.PeekLiveRoomByUrl(rawUrl); err == nil && room != nil {
 			return room.NickName
 		}
 	}
-	return i.Live.GetOptions().NickName
+	if opts := i.Live.GetOptions(); opts != nil {
+		return opts.NickName
+	}
+	return ""
 }

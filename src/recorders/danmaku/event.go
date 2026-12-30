@@ -26,6 +26,7 @@ type Event struct {
 	EventTimestamp int64
 	Text           string
 	Color          int
+	HasColor       bool // 显式指定颜色（含黑色 0）时为 true，避免被兜底为默认白色
 	Mode           int
 	UID            string
 	Username       string
@@ -47,7 +48,7 @@ func NormalizeEvent(event Event) Event {
 	} else {
 		event.EventTimestamp = normalizeTimestamp(event.EventTimestamp)
 	}
-	if event.Color <= 0 {
+	if event.Color < 0 || (event.Color == 0 && !event.HasColor) {
 		event.Color = 16777215
 	}
 	if event.Mode <= 0 {

@@ -18,12 +18,16 @@ import { highlight, languages } from 'prismjs';
 import 'prismjs/components/prism-yaml';
 import 'prismjs/themes/prism.css';
 import API from '../../utils/api';
+import { subscribeSSE, unsubscribeSSE } from '../../utils/sse';
 import './config-info.css';
 import './config-gui.css';
 import {
-  OutputTemplatePreview, getFFmpegInheritance, getFFmpegDisplayValue,
+  OutputTemplatePreview, getFFmpegInheritance, getFFmpegDisplayValue, type StreamPreference,
 } from './shared-fields';
 import CloudUploadSettings from './CloudUploadSettings';
+import VideoSplitFields from './VideoSplitFields';
+import { videoSplitFormValues, videoSplitUpdates } from './video-split';
+import { streamPreferenceFormValues, streamPreferenceUpdates, trackConfigChanges } from './stream-preference';
 
 const api = new API();
 const { TextArea } = Input;
@@ -138,6 +142,17 @@ interface EffectiveConfig {
       icon: string;
       level: string;
     };
+    wxpusher?: {
+      enable: boolean;
+      appToken: string;
+      uids: string[];
+    };
+    gotify?: {
+      enable: boolean;
+      serverURL: string;
+      token: string;
+      priority: number;
+    };
   };
   app_data_path: string;
   actual_app_data_path: string;
@@ -156,10 +171,7 @@ interface EffectiveConfig {
     url: string;
   };
   // 流偏好配置（新版）
-  stream_preference?: {
-    quality?: string;
-    attributes?: Record<string, string>;
-  };
+  stream_preference?: StreamPreference;
 }
 
 interface PlatformStat {
@@ -174,6 +186,7 @@ interface PlatformStat {
   interval?: number;
   effective_interval?: number;
   actual_access_interval?: number;
+  stream_preference?: StreamPreference | null;
   warning_message?: string;
   out_put_path?: string;
   ffmpeg_path?: string;
@@ -183,6 +196,7 @@ interface PlatformStatsResponse {
   platforms: PlatformStat[];
   available_platforms: string[];
   global_interval: number;
+  platform_rate_limit_enabled?: boolean;
 }
 
 // 实际生效值显示组件
@@ -376,23 +390,19 @@ const GlobalSettings: React.FC<{
   loading: boolean;
 }> = ({ config, onUpdate, loading }) => {
   const [form] = Form.useForm();
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (config) {
+      dirtyFieldsRef.current.clear();
       // 转换单位：纳秒 -> 秒
-      // 转换 attributes: map -> array
       const displayConfig = {
         ...config,
         video_split_strategies: config.video_split_strategies ? {
           ...config.video_split_strategies,
           max_duration: config.video_split_strategies.max_duration / 1000000000
         } : undefined,
-        stream_preference: config.stream_preference ? {
-          ...config.stream_preference,
-          attributes: config.stream_preference.attributes
-            ? Object.entries(config.stream_preference.attributes).map(([key, value]) => ({ key, value }))
-            : []
-        } : { attributes: [] }
+        stream_preference: streamPreferenceFormValues(config.stream_preference)
       };
       form.setFieldsValue(displayConfig);
     }
@@ -402,26 +412,16 @@ const GlobalSettings: React.FC<{
     try {
       const values = await form.validateFields();
       // 转换单位：秒 -> 纳秒
-      // 转换 attributes: array -> map
-      const attributesArray = values.stream_preference?.attributes || [];
-      const attributesMap: Record<string, string> = {};
-      for (const item of attributesArray) {
-        if (item.key && item.value !== undefined) {
-          attributesMap[item.key] = item.value;
-        }
-      }
       const updates = {
         ...values,
         video_split_strategies: values.video_split_strategies ? {
           ...values.video_split_strategies,
           max_duration: (values.video_split_strategies.max_duration || 0) * 1000000000
         } : undefined,
-        stream_preference: values.stream_preference ? {
-          quality: values.stream_preference.quality || undefined,
-          attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
-        } : undefined
+        stream_preference: streamPreferenceUpdates(values.stream_preference, dirtyFieldsRef.current)
       };
       await onUpdate(updates);
+      dirtyFieldsRef.current.clear();
       message.success('设置已保存');
     } catch (error: any) {
       console.error('保存全局设置失败:', error);
@@ -440,7 +440,12 @@ const GlobalSettings: React.FC<{
 
   return (
     <div className="config-content">
-      <Form form={form} layout="vertical">
+      <Form
+        form={form}
+        layout="vertical"
+        disabled={loading}
+        onValuesChange={changes => trackConfigChanges(dirtyFieldsRef.current, changes)}
+      >
         {/* RPC 设置 */}
         <Card title="RPC 服务设置" size="small" style={{ marginBottom: 16 }} id="global-rpc">
           <ConfigField label="启用 RPC" description="启用后可通过 Web 界面管理录播机">
@@ -875,8 +880,21 @@ const NotifySettings: React.FC<{
 
   const handleSave = async () => {
     try {
+      const values = form.getFieldsValue();
+      if (values?.gotify?.enable) {
+        const serverURL = (values.gotify.serverURL || '').trim();
+        const token = (values.gotify.token || '').trim();
+        if (!serverURL || !/^https?:\/\/.+/i.test(serverURL)) {
+          message.error('启用 Gotify 通知时，服务器地址必须以 http:// 或 https:// 开头');
+          return;
+        }
+        if (!token) {
+          message.error('启用 Gotify 通知时，应用 Token 不能为空');
+          return;
+        }
+      }
       const updates = {
-        notify: form.getFieldsValue(),
+        notify: values,
       };
       await onUpdate(updates);
       message.success('通知设置已保存');
@@ -1024,6 +1042,30 @@ const NotifySettings: React.FC<{
           </ConfigField>
         </Card>
 
+        {/* Gotify 通知 */}
+        <Card title={<><BellOutlined /> Gotify 推送</>} size="small" style={{ marginBottom: 16 }}>
+          <ConfigField label="启用" description="开启后会在直播开始/结束、录制摘要及系统告警时发送 Gotify 推送通知">
+            <Form.Item name={['gotify', 'enable']} valuePropName="checked" noStyle>
+              <Switch />
+            </Form.Item>
+          </ConfigField>
+          <ConfigField label="服务器地址" description="自托管 Gotify 服务器地址（仅支持 http:// 或 https://）">
+            <Form.Item name={['gotify', 'serverURL']} noStyle>
+              <Input placeholder="http://192.168.1.100:8080" style={{ width: 350 }} />
+            </Form.Item>
+          </ConfigField>
+          <ConfigField label="应用 Token" description="在 Gotify 后台创建应用后获取的 Token（通过 X-Gotify-Key 请求头发送）">
+            <Form.Item name={['gotify', 'token']} noStyle>
+              <Input.Password placeholder="请输入 Gotify 应用 Token" style={{ width: 350 }} />
+            </Form.Item>
+          </ConfigField>
+          <ConfigField label="消息优先级" description="范围 0-10，数值越大优先级越高，默认为 5">
+            <Form.Item name={['gotify', 'priority']} noStyle>
+              <InputNumber min={0} max={10} precision={0} style={{ width: 150 }} />
+            </Form.Item>
+          </ConfigField>
+        </Card>
+
         <div className="config-actions">
           <Button
             type="primary"
@@ -1082,6 +1124,7 @@ const PlatformSettings: React.FC<{
   }
 
   const { platforms, available_platforms, global_interval } = platformStats;
+  const platformRateLimitEnabled = platformStats.platform_rate_limit_enabled ?? true;
 
   // 分组平台：有直播间的 vs 只有配置没有直播间的
   const platformsWithRooms = platforms.filter(p => p.has_rooms);
@@ -1095,6 +1138,7 @@ const PlatformSettings: React.FC<{
       console.error(`保存平台设置 (${platformKey}) 失败:`, error);
       const errorMsg = error?.err_msg || error?.message || '未知错误';
       message.error('保存失败: ' + errorMsg);
+      throw error;
     }
   };
 
@@ -1186,6 +1230,7 @@ const PlatformSettings: React.FC<{
             platform={platform}
             globalConfig={globalConfig}
             globalInterval={global_interval}
+            platformRateLimitEnabled={platformRateLimitEnabled}
             onSave={(values) => handleSave(platform.platform_key, values)}
             onDelete={() => handleDelete(platform.platform_key)}
             loading={loading}
@@ -1208,6 +1253,15 @@ const PlatformSettings: React.FC<{
         showIcon
         style={{ marginBottom: 16 }}
       />
+      {!platformRateLimitEnabled && (
+        <Alert
+          message="平台级访问限流已暂时停用"
+          description="min_access_interval_sec 配置会被保留，但当前不会限制请求间隔或同平台并发。后续调度策略改善后再恢复生效。"
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+        />
+      )}
 
       {/* 正在监控的平台 */}
       {platformsWithRooms.length > 0 && (
@@ -1257,49 +1311,83 @@ const PlatformConfigForm: React.FC<{
   platform: PlatformStat;
   globalConfig: EffectiveConfig;
   globalInterval: number;
-  onSave: (values: any) => void;
-  onDelete: () => void;
+  platformRateLimitEnabled: boolean;
+  onSave: (values: any) => Promise<void> | void;
+  onDelete: () => Promise<void> | void;
   loading: boolean;
   onNavigateToRoom: (liveId: string) => void;
-}> = ({ platform, globalConfig, globalInterval, onSave, onDelete, loading, onNavigateToRoom }) => {
+}> = ({ platform, globalConfig, globalInterval, platformRateLimitEnabled, onSave, onDelete, loading, onNavigateToRoom }) => {
   const [form] = Form.useForm();
+  const lastTargetKeyRef = useRef<string | null>(null);
+  const lastHasConfigRef = useRef<boolean | null>(null);
+  const lastSyncedValuesRef = useRef<Record<string, any> | null>(null);
+  const lastSyncedSnapshotRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (platform) {
-      // 转换 attributes: map -> array
-      const displayPlatform = {
-        ...platform,
-        stream_preference: (platform as any).stream_preference ? {
-          ...(platform as any).stream_preference,
-          attributes: (platform as any).stream_preference.attributes
-            ? Object.entries((platform as any).stream_preference.attributes).map(([key, value]) => ({ key, value }))
-            : []
-        } : { attributes: [] }
-      };
+    if (!platform) return;
+    // 仅提取表单实际编辑的配置字段，隔离 rooms / listening_count / warning_message 等实时展示字段，
+    // 避免 SSE 刷新变更 platform 引用时反复重写表单、静默丢弃用户未保存修改
+    const displayPlatform: Record<string, any> = {
+      interval: platform.interval,
+      min_access_interval_sec: platform.min_access_interval_sec,
+      out_put_path: platform.out_put_path,
+      ffmpeg_path: platform.ffmpeg_path,
+      out_put_tmpl: (platform as any).out_put_tmpl,
+      feature: (platform as any).feature,
+      ...videoSplitFormValues((platform as any).video_split_strategies, globalConfig?.video_split_strategies),
+      stream_preference: streamPreferenceFormValues(platform.stream_preference)
+    };
+
+    const targetKey = platform.platform_key;
+    const snapshot = JSON.stringify(displayPlatform);
+    const targetChanged = lastTargetKeyRef.current !== targetKey;
+    const configDeleted = lastHasConfigRef.current === true && !platform.has_config;
+
+    if (targetChanged || configDeleted || lastSyncedSnapshotRef.current === null) {
+      dirtyFieldsRef.current.clear();
       form.setFieldsValue(displayPlatform);
+      lastTargetKeyRef.current = targetKey;
+      lastHasConfigRef.current = platform.has_config;
+      lastSyncedValuesRef.current = displayPlatform;
+      lastSyncedSnapshotRef.current = snapshot;
+      return;
     }
-  }, [platform, form]);
+
+    lastHasConfigRef.current = platform.has_config;
+    if (snapshot === lastSyncedSnapshotRef.current) {
+      return;
+    }
+
+    if (dirtyFieldsRef.current.size === 0) {
+      form.setFieldsValue(displayPlatform);
+    } else {
+      // 用户正在编辑部分字段：仅增量同步未被用户修改且服务端确实变化的字段
+      const prevValues = lastSyncedValuesRef.current || {};
+      const patch: Record<string, any> = {};
+      for (const [key, nextVal] of Object.entries(displayPlatform)) {
+        if (!dirtyFieldsRef.current.has(key) && JSON.stringify(prevValues[key]) !== JSON.stringify(nextVal)) {
+          patch[key] = nextVal;
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        form.setFieldsValue(patch);
+      }
+    }
+    lastSyncedValuesRef.current = displayPlatform;
+    lastSyncedSnapshotRef.current = snapshot;
+  }, [platform, form, globalConfig]);
 
 
   const handleSubmit = async () => {
     try {
       const values = await form.validateFields();
-      // 转换 attributes: array -> map
-      const attributesArray = values.stream_preference?.attributes || [];
-      const attributesMap: Record<string, string> = {};
-      for (const item of attributesArray) {
-        if (item.key && item.value !== undefined) {
-          attributesMap[item.key] = item.value;
-        }
-      }
       const updatedValues = {
-        ...values,
-        stream_preference: values.stream_preference ? {
-          quality: values.stream_preference.quality || undefined,
-          attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
-        } : undefined
+        ...videoSplitUpdates(values),
+        stream_preference: streamPreferenceUpdates(values.stream_preference, dirtyFieldsRef.current)
       };
-      onSave(updatedValues);
+      await onSave(updatedValues);
+      dirtyFieldsRef.current.clear();
     } catch (error) {
       // Validation failed
     }
@@ -1315,7 +1403,13 @@ const PlatformConfigForm: React.FC<{
 
   return (
     <div id={`platforms-${platformKey}`}>
-      <Form form={form} layout="vertical">
+      <Form
+        form={form}
+        layout="vertical"
+        disabled={loading}
+        onValuesChange={changes => trackConfigChanges(dirtyFieldsRef.current, changes)}
+      >
+        <VideoSplitFields form={form} source="全局" inherited={globalConfig?.video_split_strategies} />
         <ConfigField
           label="检测间隔 (秒)"
           description={`当前平台有 ${platform.listening_count} 个直播间正在监控`}
@@ -1341,18 +1435,31 @@ const PlatformConfigForm: React.FC<{
         </ConfigField>
 
         <ConfigField
-          label="最小访问间隔 (秒)"
-          description="该平台 API 的最小访问间隔，用于防风控。若监控数量过多导致频率过快，系统会自动增加检测间隔。"
+          label={`最小访问间隔 (秒${platformRateLimitEnabled ? '' : '，暂未启用'})`}
+          description={platformRateLimitEnabled
+            ? '该平台 API 的最小访问间隔，用于防风控。若监控数量过多导致频率过快，系统会自动增加检测间隔。'
+            : '配置值会继续保留，但平台级访问限流关闭期间不会生效。'}
           id={`platforms-${platformKey}-min_access_interval_sec`}
-          inheritance={{
+          inheritance={platformRateLimitEnabled ? {
             source: 'default',
             isOverridden: (platform.min_access_interval_sec || 0) > 0,
             inheritedValue: '不限制 (0)',
-          }}
-          valueDisplay={(platform.min_access_interval_sec || 0) > 0 ? platform.min_access_interval_sec : '不限制 (0)'}
+          } : undefined}
+          effectiveValue={platformRateLimitEnabled ? undefined : '当前不生效'}
+          valueDisplay={!platformRateLimitEnabled
+            ? ((platform.min_access_interval_sec || 0) > 0
+              ? `已配置 ${platform.min_access_interval_sec} 秒（暂不生效）`
+              : '暂未启用')
+            : ((platform.min_access_interval_sec || 0) > 0 ? platform.min_access_interval_sec : '不限制 (0)')}
         >
           <Form.Item name="min_access_interval_sec" rules={[{ type: 'number', min: 0, message: '不能为负数' }]}>
-            <InputNumber min={0} max={3600} style={{ width: 200 }} placeholder="0 (不限制)" />
+            <InputNumber
+              min={0}
+              max={3600}
+              style={{ width: 200 }}
+              placeholder="0 (不限制)"
+              disabled={!platformRateLimitEnabled}
+            />
           </Form.Item>
         </ConfigField>
 
@@ -1469,7 +1576,7 @@ const PlatformConfigForm: React.FC<{
           inheritance={{
             source: 'global',
             linkTo: '/configInfo?tab=global',
-            isOverridden: !!(platform as any).stream_preference?.quality,
+            isOverridden: !!platform.stream_preference?.quality,
             inheritedValue: globalConfig?.stream_preference?.quality || '(自动选择)'
           }}
         >
@@ -1484,7 +1591,7 @@ const PlatformConfigForm: React.FC<{
 
         <ConfigField
           label="流属性偏好"
-          description="键值对形式的流属性筛选条件，留空则继承全局设置"
+          description="删除属性行可继承全局设置，保留属性名并留空属性值可移除上级的同名属性"
         >
           <Form.List name={['stream_preference', 'attributes']}>
             {(fields, { add, remove }) => (
@@ -1503,7 +1610,6 @@ const PlatformConfigForm: React.FC<{
                     <Form.Item
                       {...restField}
                       name={[name, 'value']}
-                      rules={[{ required: true, message: '请输入属性值' }]}
                       noStyle
                     >
                       <Input placeholder="属性值" style={{ width: 150 }} />
@@ -1607,42 +1713,80 @@ export const RoomConfigForm: React.FC<{
   platformId?: string; // New prop for explicit platform ID
 }> = ({ room, globalConfig, onSave, loading, onRefresh, platformId }) => {
   const [form] = Form.useForm();
+  // 首页的房间详情也复用此表单，保存和回填期间暂停编辑，避免丢失后续修改。
+  const [submitting, setSubmitting] = useState(false);
+  const platformKey = platformId || room.address || '';
+  const platformConfig = (globalConfig?.platform_configs as any)?.[platformKey];
+  const lastTargetKeyRef = useRef<string | null>(null);
+  const lastSyncedValuesRef = useRef<Record<string, any> | null>(null);
+  const lastSyncedSnapshotRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (room) {
-      // 转换 attributes: map -> array
-      const displayRoom = {
-        ...room,
-        stream_preference: room.stream_preference ? {
-          ...room.stream_preference,
-          attributes: room.stream_preference.attributes
-            ? Object.entries(room.stream_preference.attributes).map(([key, value]) => ({ key, value }))
-            : []
-        } : { attributes: [] }
-      };
+    if (!room) return;
+    // 仅提取表单实际编辑的配置字段，隔离 host_name / room_name / status 等动态展示字段，
+    // 避免 SSE 自动刷新引起 room 对象引用变化后覆盖用户尚未保存的配置输入
+    const displayRoom: Record<string, any> = {
+      nick_name: room.nick_name,
+      is_listening: room.is_listening,
+      notify_only: room.notify_only,
+      quality: room.quality,
+      audio_only: room.audio_only,
+      interval: room.interval,
+      out_put_path: room.out_put_path,
+      ffmpeg_path: room.ffmpeg_path,
+      out_put_tmpl: room.out_put_tmpl,
+      feature: room.feature,
+      ...videoSplitFormValues(room.video_split_strategies, platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies),
+      stream_preference: streamPreferenceFormValues(room.stream_preference)
+    };
+
+    const targetKey = room.live_id || room.url || '';
+    const snapshot = JSON.stringify(displayRoom);
+    const targetChanged = lastTargetKeyRef.current !== targetKey;
+
+    if (targetChanged || lastSyncedSnapshotRef.current === null) {
+      dirtyFieldsRef.current.clear();
       form.setFieldsValue(displayRoom);
+      lastTargetKeyRef.current = targetKey;
+      lastSyncedValuesRef.current = displayRoom;
+      lastSyncedSnapshotRef.current = snapshot;
+      return;
     }
-  }, [room, form]);
+
+    if (snapshot === lastSyncedSnapshotRef.current) {
+      return;
+    }
+
+    if (dirtyFieldsRef.current.size === 0) {
+      form.setFieldsValue(displayRoom);
+    } else {
+      // 用户正在编辑部分字段：仅增量同步未被用户修改且服务端确实变化的字段
+      const prevValues = lastSyncedValuesRef.current || {};
+      const patch: Record<string, any> = {};
+      for (const [key, nextVal] of Object.entries(displayRoom)) {
+        if (!dirtyFieldsRef.current.has(key) && JSON.stringify(prevValues[key]) !== JSON.stringify(nextVal)) {
+          patch[key] = nextVal;
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        form.setFieldsValue(patch);
+      }
+    }
+    lastSyncedValuesRef.current = displayRoom;
+    lastSyncedSnapshotRef.current = snapshot;
+  }, [room, form, platformConfig, globalConfig]);
 
   const handleSubmit = async () => {
     try {
       const values = await form.validateFields();
-      // 转换 attributes: array -> map
-      const attributesArray = values.stream_preference?.attributes || [];
-      const attributesMap: Record<string, string> = {};
-      for (const item of attributesArray) {
-        if (item.key && item.value !== undefined) {
-          attributesMap[item.key] = item.value;
-        }
-      }
       const updatedValues = {
-        ...values,
-        stream_preference: values.stream_preference ? {
-          quality: values.stream_preference.quality || undefined,
-          attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
-        } : undefined
+        ...videoSplitUpdates(values),
+        stream_preference: streamPreferenceUpdates(values.stream_preference, dirtyFieldsRef.current)
       };
+      setSubmitting(true);
       await onSave(updatedValues);
+      dirtyFieldsRef.current.clear();
       message.success('直播间配置已更新');
       if (onRefresh) onRefresh();
     } catch (error: any) {
@@ -1653,17 +1797,20 @@ export const RoomConfigForm: React.FC<{
         const errorMsg = error?.err_msg || error?.message || '未知错误';
         message.error('保存失败: ' + errorMsg);
       }
+    } finally {
+      setSubmitting(false);
     }
   };
 
-
-  // Use platformId if provided, derived from backend using raw URL usually
-  // Fallback to room.address (CN Name) only if platformId is missing, but that usually fails for config lookup
-  const platformKey = platformId || room.address || '';
-  const platformConfig = (globalConfig?.platform_configs as any)?.[platformKey];
-
   return (
-    <Form form={form} layout="vertical">
+    <Form
+      form={form}
+      layout="vertical"
+      disabled={loading || submitting}
+      onValuesChange={changes => trackConfigChanges(dirtyFieldsRef.current, changes)}
+    >
+      <VideoSplitFields form={form} source={platformConfig?.video_split_strategies != null ? "平台" : "全局"}
+        inherited={platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies} />
       <ConfigField
         label="别名"
         description="在列表中显示的名称"
@@ -1870,7 +2017,7 @@ export const RoomConfigForm: React.FC<{
 
       <ConfigField
         label="流属性偏好"
-        description="键值对形式的流属性筛选条件，留空则继承平台/全局设置"
+        description="删除属性行可继承平台/全局设置，保留属性名并留空属性值可移除上级的同名属性"
       >
         <Form.List name={['stream_preference', 'attributes']}>
           {(fields, { add, remove }) => (
@@ -1889,7 +2036,6 @@ export const RoomConfigForm: React.FC<{
                   <Form.Item
                     {...restField}
                     name={[name, 'value']}
-                    rules={[{ required: true, message: '请输入属性值' }]}
                     noStyle
                   >
                     <Input placeholder="属性值" style={{ width: 150 }} />
@@ -1921,7 +2067,7 @@ export const RoomConfigForm: React.FC<{
           // @ts-ignore
           icon={<SaveOutlined />}
           onClick={handleSubmit}
-          loading={loading}
+          loading={loading || submitting}
         >
           保存直播间配置
         </Button>
@@ -2063,10 +2209,53 @@ const ConfigInfo: React.FC = () => {
     loadConfig();
   }, [loadConfig]);
 
+  // 订阅 SSE 事件，当直播间初始化完成或列表变更时做防抖自动刷新，
+  // 避免异步初始化完成后设置页停留在“未知主播”同时防止并发刷新请求风暴
+  useEffect(() => {
+    let disposed = false;
+    let requestSeq = 0;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleRefreshPlatformStats = () => {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+      }
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        const seq = ++requestSeq;
+        api.getPlatformStats()
+          .then(platforms => {
+            if (!disposed && seq === requestSeq) {
+              setPlatformStats(platforms as PlatformStatsResponse);
+            }
+          })
+          .catch(() => {
+            // 后台自动刷新失败时静默忽略，保留当前已展示数据
+          });
+      }, 400);
+    };
+
+    const liveUpdateSubId = subscribeSSE('*', 'live_update', scheduleRefreshPlatformStats);
+    const listChangeSubId = subscribeSSE('*', 'list_change', scheduleRefreshPlatformStats);
+
+    return () => {
+      disposed = true;
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      unsubscribeSSE(liveUpdateSubId);
+      unsubscribeSSE(listChangeSubId);
+    };
+  }, []);
+
   // 处理 Hash 路由
   // 处理路由导航 (Hash & Search Params)
+  const hasPlatformStats = platformStats !== null;
   const location = useLocation();
   useEffect(() => {
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+
     const handleNavigation = () => {
       // 优先解析 Search Params
       const searchParams = new URLSearchParams(location.search);
@@ -2085,9 +2274,13 @@ const ConfigInfo: React.FC = () => {
         setActiveTab(tab);
       }
 
+      if (!hasPlatformStats) {
+        return;
+      }
+
       // 尝试定位元素 (Scrolling)
       // 如果有 param id (platform=xxx or room=xxx)，或者是 hash element id
-      setTimeout(() => {
+      const scrollTimer = setTimeout(() => {
         let elementId = '';
 
         // 1. Check params
@@ -2107,14 +2300,20 @@ const ConfigInfo: React.FC = () => {
           if (element) {
             element.scrollIntoView({ behavior: 'smooth', block: 'center' });
             element.classList.add('config-item-highlight');
-            setTimeout(() => element.classList.remove('config-item-highlight'), 2000);
+            const highlightTimer = setTimeout(() => element.classList.remove('config-item-highlight'), 2000);
+            timers.push(highlightTimer);
           }
         }
       }, 500);
+      timers.push(scrollTimer);
     };
 
     handleNavigation();
-  }, [location, platformStats]); // 监听 location 变化
+
+    return () => {
+      timers.forEach(timer => clearTimeout(timer));
+    };
+  }, [location, hasPlatformStats]); // 仅在路由变化或平台统计首次加载完成时定位，避免 SSE 刷新反复抢占焦距
 
 
   // 更新全局配置
@@ -2265,6 +2464,13 @@ const ConfigInfo: React.FC = () => {
   // YAML 模式内容
   const renderYamlMode = () => (
     <div className="config-content">
+      <Alert
+        type="warning"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message="这里是配置文件的快照，编辑久了保存前建议先重新加载一次"
+        description="后台会在运行中自动续期各平台 Cookie。掩码显示的值（如 Soop 密码）保存时始终沿用服务器上的最新原文，不受这份快照影响；Cookie 则按“这条与服务器当前值是否一致”来判断你有没有改过——拿着过期快照保存，里面那条旧 Cookie 会被当成你手写的改动，把期间刚续好的新值顶回去。注意“刷新”会用服务器上的配置覆盖编辑器里尚未保存的修改。"
+      />
       <Editor
         value={rawConfig}
         onValueChange={code => setRawConfig(code)}

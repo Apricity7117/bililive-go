@@ -81,6 +81,28 @@
     }
     ```
         
+### 抖音直播间的可用流
+
+普通详情请求返回最近一次取流的缓存。已开播的抖音房间可用 `GET /api/lives/{id}?refresh_streams=1` 主动刷新，也适用于仅提醒的房间。刷新不会启动或中断录制。
+
+- `available_streams` 包含画质标识、名称、格式、可选的标称参数及 `attributes_for_stream_select`。列表不包含临时播放地址。
+- 真原画（`real_origin`）的标称宽高可来自房间信息。未配置选流偏好时优先真原画，两档标称宽高都有效且原画（`origin`）的总像素数更大时选原画。
+- `available_stream_attributes` 用于筛选候选，`available_streams_updated_at` 是上次获取时间的 Unix 秒数。
+- `recorder_status.stream_quality` 表示实际选中的档位。实际视频参数见 `actual_resolution`、`actual_video_codec` 和 `actual_video_bitrate`。
+
+## `POST /api/lives/{id}/switchStream` 切换录制流
+
+将所选条目的 `quality` 和 `attributes_for_stream_select` 分别作为 `quality` 和 `attributes` 提交。例如，以下请求选择抖音真原画 FLV。
+
+```json
+{
+  "quality": "real_origin",
+  "attributes": {"画质": "real_origin", "format_name": "flv", "index": "0"}
+}
+```
+
+选择会保存到房间的 `stream_preference`。已在录制的房间会保存当前文件并重新开始录制。其余房间在下次录制时使用新偏好。真原画缺失、无法播放或只有音频时，优先回退至原画 FLV，已保存的偏好不变。
+
 ## `POST /api/lives` Add live
 - Request:  
     ```text
@@ -234,3 +256,33 @@
         "data": "OK"
     }
     ```
+
+## 平台与房间的视频分片策略
+
+以下更新入口支持 `video_split_strategies`：
+
+- `PATCH /api/config/platforms/{platform}`：平台覆盖。
+- `PATCH /api/config/rooms/id/{id}`：按直播间 ID 更新。
+- `PATCH /api/config/rooms/{url}`：按 URL 更新，URL 需要编码。
+
+```json
+{
+  "video_split_strategies": {
+    "on_room_name_changed": true,
+    "max_duration": 600000000000,
+    "max_file_size": "1GB"
+  }
+}
+```
+
+`max_duration` 在 JSON API 中以纳秒为单位（上例为 10 分钟），在 YAML 中使用 `10m` 等时长格式；WebUI 以秒显示。`max_file_size` 支持字节数或 `1GB`、`500MB` 等字符串。
+
+三个字段作为一组，按“全局 → 平台 → 房间”覆盖。首次设置覆盖时，未提供的字段为零值；更新已有覆盖时，未提供的字段保留原值。显式 `false` 或 `0` 可禁用对应策略；省略整个 `video_split_strategies` 不修改当前设置。非零最大时长至少为 1 分钟。未知字段、类型错误、无效文件大小或负数限制会返回 HTTP 400，且不会提交配置。发送以下内容清除当前层的整组覆盖，恢复继承上一级配置：
+
+```json
+{"video_split_strategies": null}
+```
+
+WebUI 的平台和房间配置提供“覆盖视频分片策略”开关，关闭并保存即恢复继承。运行中的下载器不会立即重建，文件大小等启动参数从下一次录制启动起使用新值。
+
+原生 FLV 下载器不支持按最大时长和最大文件大小分片，需要这两种策略时应使用 FFmpeg 或录播姬。原生 FLV 的限制提示也按房间最终配置判断。

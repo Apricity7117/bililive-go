@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/events"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/tools"
 	"github.com/bililive-go/bililive-go/src/types"
 	"github.com/sirupsen/logrus"
 )
@@ -32,6 +34,7 @@ type Manager struct {
 	runningTasks  map[int64]context.CancelFunc
 	taskCallbacks map[int64]func(*PipelineTask) // 按 task.ID 索引的完成回调（不经过持久化）
 	mu            sync.RWMutex
+	closed        bool
 	wg            sync.WaitGroup
 	eventDispatch events.Dispatcher
 	ticker        *time.Ticker
@@ -86,7 +89,7 @@ func (m *Manager) RegisterStage(name string, factory StageFactory) {
 
 // Start 启动管理器（实现 Module 接口）
 func (m *Manager) Start(ctx context.Context) error {
-	// 重置所有运行中的任务（处理程序非正常退出的情况）
+	// 恢复中断的任务，修复 FLV 时异常中断的任务需用户确认后再执行。
 	if err := m.store.ResetRunningTasks(m.ctx); err != nil {
 		logrus.WithError(err).Warn("failed to reset running pipeline tasks")
 	}
@@ -102,6 +105,14 @@ func (m *Manager) Start(ctx context.Context) error {
 
 // Close 停止管理器（实现 Module 接口）
 func (m *Manager) Close(ctx context.Context) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	m.mu.Unlock()
+
 	m.cancel()
 	if m.ticker != nil {
 		m.ticker.Stop()
@@ -171,7 +182,13 @@ func (m *Manager) startTask(task *PipelineTask) {
 	// 更新任务状态为运行中
 	task.MarkStarted()
 	if err := m.store.UpdateTask(m.ctx, task); err != nil {
-		logrus.WithError(err).Error("failed to update pipeline task status")
+		// 状态仍为待执行时不能启动修复，否则重启后无法识别中断的任务。
+		cancel()
+		m.mu.Lock()
+		delete(m.runningTasks, task.ID)
+		m.mu.Unlock()
+		logrus.WithError(err).WithField("task_id", task.ID).Error("无法保存任务运行状态，暂不执行")
+		return
 	}
 
 	// 广播任务状态变化
@@ -203,6 +220,7 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 		Ctx:        ctx,
 		RecordInfo: task.RecordInfo,
 		Logger: livelogger.New(livelogger.DefaultBufferSize, logrus.Fields{
+			"task_id":  task.ID,
 			"platform": task.RecordInfo.Platform,
 			"host":     task.RecordInfo.HostName,
 			"room":     task.RecordInfo.RoomName,
@@ -220,16 +238,36 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 		copy(preservedResults, task.StageResults[:startStage])
 	}
 
+	// 正常关闭时根上下文会先取消，仍需在关闭数据库前写入修复进度。
+	saveRepair := func() error {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return m.store.UpdateTask(saveCtx, task)
+	}
+	var persistErr error
+	execCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	pipelineCtx.Ctx = execCtx
 	results, err := m.executor.Execute(
 		pipelineCtx,
 		task.PipelineConfig,
-		task.CurrentFiles,
+		task.resumeFiles(task.CurrentFiles, startStage),
 		startStage,
 		func(stageIndex int, stageName string, status StageStatus) {
 			// 更新任务进度
 			task.CurrentStage = stageIndex
 			task.UpdateProgress()
-			if err := m.store.UpdateTask(ctx, task); err != nil {
+			if stageName == StageNameFixFlv {
+				if status != StageStatusRunning {
+					// 成功时由下面的回调同时写入状态和文件，失败时由任务收尾写入。
+					return
+				}
+				pipelineCtx.FLVRepairBatch = tools.NewFLVRepairBatch(task.ID, task.CreatedAt)
+				if persistErr = saveRepair(); persistErr != nil {
+					stop()
+					return
+				}
+			} else if err := m.store.UpdateTask(ctx, task); err != nil {
 				logrus.WithError(err).Warn("failed to update pipeline task progress")
 			}
 			m.broadcastTaskUpdate(task)
@@ -242,12 +280,27 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 				task.StageResults = append(task.StageResults, StageResult{})
 			}
 			task.StageResults[stageIndex] = result
-			if err := m.store.UpdateTask(ctx, task); err != nil {
+			if batch := pipelineCtx.FLVRepairBatch; batch != nil {
+				pipelineCtx.FLVRepairBatch = nil
+				persistErr = saveRepair()
+				batch.Finish(persistErr == nil)
+				if persistErr != nil {
+					task.CurrentFiles = result.InputFiles
+					stop()
+				}
+			} else if err := m.store.UpdateTask(ctx, task); err != nil {
 				logrus.WithError(err).Warn("failed to persist stage result")
 			}
 		},
 	)
 
+	if persistErr != nil {
+		err = fmt.Errorf("保存 FLV 修复进度失败: %w", persistErr)
+		if len(results) > 0 {
+			last := &results[len(results)-1]
+			last.Status, last.ErrorMessage, last.OutputFiles = StageStatusFailed, err.Error(), nil
+		}
+	}
 	// 合并：保留之前的结果 + 新执行的结果
 	if preservedResults != nil {
 		task.StageResults = append(preservedResults, results...)
@@ -256,11 +309,27 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 	}
 
 	if err != nil {
-		if ctx.Err() == context.Canceled {
+		if m.ctx.Err() != nil && errors.Is(err, context.Canceled) && containsFLVRepair(task.currentStageConfig()) {
+			// 仅正常关闭时恢复为待执行。异常退出遗留的 running 仍需人工处理。
+			if i := task.CurrentStage; i < len(task.StageResults) {
+				if task.StageResults[i].Status == StageStatusCompleted {
+					task.CurrentStage++
+				} else {
+					task.StageResults = task.StageResults[:i]
+				}
+			}
+			task.UpdateProgress()
+			task.Status, task.StartedAt = PipelineStatusPending, nil
+		} else if ctx.Err() == context.Canceled {
 			task.MarkCancelled()
 			logrus.WithField("task_id", task.ID).Info("pipeline task cancelled")
 		} else {
 			task.MarkFailed(err)
+			if len(results) > 0 {
+				if lastOutput := results[len(results)-1].OutputFiles; len(lastOutput) > 0 {
+					task.CurrentFiles = lastOutput
+				}
+			}
 			logrus.WithError(err).WithField("task_id", task.ID).Error("pipeline task failed")
 		}
 	} else {
@@ -276,9 +345,15 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 	// 保存最后阶段输出的快照（清理前），用于回调提取上传文件详情
 	task.LastStageFiles = pipelineCtx.LastStageFiles
 
-	// 更新任务状态
-	if err := m.store.UpdateTask(m.ctx, task); err != nil {
-		logrus.WithError(err).Error("failed to update pipeline task status after execution")
+	// 关闭时仍需保存修复任务的最终状态，避免把正常退出误判为崩溃。
+	var saveErr error
+	if task.Status == PipelineStatusPending || containsFLVRepair(task.currentStageConfig()) {
+		saveErr = saveRepair()
+	} else {
+		saveErr = m.store.UpdateTask(m.ctx, task)
+	}
+	if saveErr != nil {
+		logrus.WithError(saveErr).Error("failed to update pipeline task status after execution")
 	}
 
 	// 广播任务状态变化
@@ -321,15 +396,29 @@ func FileInfoToDetails(files []FileInfo) []notify.RecordingFileDetail {
 // EnqueueTask 添加任务到队列
 // onTaskComplete: 任务完成回调（可选），在任务对调度器可见前注册
 func (m *Manager) EnqueueTask(task *PipelineTask, onTaskComplete func(*PipelineTask)) error {
-	// 持锁覆盖 CreateTask + 回调注册，阻塞 pollLoop 的 scheduleNextTasks（需 RLock）
-	// 确保任务对调度器可见时回调已就绪
+	// 持锁覆盖 closed 检查 + CreateTask + 回调注册，阻塞 pollLoop 的 scheduleNextTasks（需 RLock），
+	// 并防止与 Close() 关闭数据库连接发生竞态。
 	m.mu.Lock()
-	if err := m.store.CreateTask(m.ctx, task); err != nil {
+	if m.closed {
+		m.mu.Unlock()
+		return fmt.Errorf("pipeline manager is closed")
+	}
+	// 应用关闭时根 context 会先于 RecorderManager.Close() 被取消，此时 m.ctx 已取消但
+	// PipelineManager 尚未 Close、数据库仍可用。使用 context.WithoutCancel(m.ctx) 搭配
+	// 短超时创建任务，确保主动停止挽救出的文件仍可持久化为 pending（下次启动继续处理）。
+	createCtx, createCancel := context.WithTimeout(context.WithoutCancel(m.ctx), 5*time.Second)
+	err := m.store.CreateTask(createCtx, task)
+	createCancel()
+	if err != nil {
 		m.mu.Unlock()
 		return fmt.Errorf("failed to create pipeline task: %w", err)
 	}
-	if onTaskComplete != nil {
+	shouldSchedule := m.ctx.Err() == nil
+	if shouldSchedule && onTaskComplete != nil {
 		m.taskCallbacks[task.ID] = onTaskComplete
+	}
+	if shouldSchedule {
+		m.wg.Add(1)
 	}
 	m.mu.Unlock()
 
@@ -342,8 +431,13 @@ func (m *Manager) EnqueueTask(task *PipelineTask, onTaskComplete func(*PipelineT
 	// 广播新任务事件
 	m.broadcastTaskUpdate(task)
 
-	// 立即尝试调度
-	bilisentry.Go(func() { m.scheduleNextTasks() })
+	// 仅在管理器未进入取消状态时立即尝试调度，避免关闭期间与 store.Close 竞态
+	if shouldSchedule {
+		bilisentry.Go(func() {
+			defer m.wg.Done()
+			m.scheduleNextTasks()
+		})
+	}
 
 	return nil
 }
@@ -494,7 +588,7 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 			if i >= len(task.StageResults) {
 				return fmt.Errorf("stage %d has not been executed, cannot retry from stage %s", i, stageName)
 			}
-			if task.StageResults[i].Status != StageStatusCompleted {
+			if task.StageResults[i].Status != StageStatusCompleted && task.StageResults[i].Status != StageStatusSkipped {
 				return fmt.Errorf("stage %d (%s) is not completed (status: %s), cannot retry from stage %s",
 					i, task.StageResults[i].StageName, task.StageResults[i].Status, stageName)
 			}
@@ -504,8 +598,55 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 	// 获取目标阶段的输入文件
 	var inputFiles []FileInfo
 	if targetStageIndex < len(task.StageResults) {
-		// 从已有的 StageResult 中取输入文件
-		inputFiles = task.StageResults[targetStageIndex].InputFiles
+		prevResult := task.StageResults[targetStageIndex]
+		if prevResult.StageName == StageNameConvertMp4 && prevResult.Status == StageStatusFailed && len(prevResult.OutputFiles) > 0 {
+			// convert_mp4 部分失败时，保留已产出的有效 MP4，避免重试覆盖已完成或用户修改过的产物；
+			// 同时保留对应源文件及其原有 Deletable 状态（兼容 delete_source=true/false 及音轨排除场景），
+			// 并按路径去重，避免多轮部分失败重试时产生重复输入。
+			producedBySource := make(map[string]FileInfo)
+			prevOutputByPath := make(map[string]FileInfo, len(prevResult.OutputFiles))
+			for _, out := range prevResult.OutputFiles {
+				prevOutputByPath[out.Path] = out
+				if out.Type != FileTypeVideo || out.SourcePath == "" || !strings.EqualFold(filepath.Ext(out.Path), ".mp4") {
+					continue
+				}
+				if info, err := os.Stat(out.Path); err == nil && !info.IsDir() && info.Size() > 0 {
+					producedBySource[out.SourcePath] = out
+				}
+			}
+			seenPaths := make(map[string]bool, len(prevResult.InputFiles)+len(producedBySource))
+			appendUnique := func(f FileInfo) {
+				if seenPaths[f.Path] {
+					return
+				}
+				seenPaths[f.Path] = true
+				inputFiles = append(inputFiles, f)
+			}
+			for _, in := range prevResult.InputFiles {
+				if produced, ok := producedBySource[in.Path]; ok {
+					appendUnique(produced)
+					if srcOut, ok := prevOutputByPath[in.Path]; ok {
+						appendUnique(srcOut)
+					} else {
+						appendUnique(in)
+					}
+					continue
+				}
+				// 如果输入是之前轮次复用的 MP4，但该文件已丢失/为空且对应源文件仍存在，
+				// 则剔除已失效的复用产物，让转换阶段重新从源文件生成。
+				if in.Type == FileTypeVideo && in.SourcePath != "" && strings.EqualFold(filepath.Ext(in.Path), ".mp4") {
+					if info, err := os.Stat(in.Path); err != nil || info.IsDir() || info.Size() == 0 {
+						if srcInfo, srcErr := os.Stat(in.SourcePath); srcErr == nil && !srcInfo.IsDir() {
+							continue
+						}
+					}
+				}
+				appendUnique(in)
+			}
+		} else {
+			// 从已有的 StageResult 中取输入文件
+			inputFiles = prevResult.InputFiles
+		}
 	} else if targetStageIndex > 0 && targetStageIndex-1 < len(task.StageResults) {
 		// 使用上一阶段的输出文件
 		inputFiles = task.StageResults[targetStageIndex-1].OutputFiles
@@ -518,17 +659,9 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 	// deleteMarkedFiles 仅在管道全部成功后执行，失败/取消时文件仍在磁盘但带有标记
 	// 因此需要结合磁盘实际存在性判断：标记但仍在 → 保留（管道未清理），标记且已删 → 跳过
 	var activeFiles []FileInfo
-	for _, f := range inputFiles {
-		isDeletable := f.Deletable
-		isUploaded := false
-		if f.Metadata != nil {
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				isUploaded = true
-			}
-		}
-
+	for _, f := range task.resumeFiles(inputFiles, targetStageIndex) {
 		if _, err := os.Stat(f.Path); os.IsNotExist(err) {
-			if isDeletable || isUploaded {
+			if f.shouldDelete() {
 				continue // 已被 deleteMarkedFiles 正常清理，跳过
 			}
 			return fmt.Errorf("input file not found, cannot retry: %s", f.Path)
@@ -666,12 +799,12 @@ func (m *Manager) EnqueueUploadTask(absPaths []string) (enqueued int, skipped []
 			{
 				Name: StageNameCloudUpload,
 				Options: map[string]any{
-					OptionStorage:        cu.StorageName,
-					OptionPathTemplate:   cu.UploadPathTmpl,
-					OptionDeleteAfter:    cu.DeleteAfterUpload,
-					OptionDeleteAllAfter: cu.DeleteAllAfterUpload,
-					OptionUploadTiming:   "after_process", // 手动上传无后续处理阶段，始终允许删除标记（不继承全局 upload_timing）
-					OptionFileTypes:      []string{string(FileTypeVideo), string(FileTypeCover)},
+					OptionStorage:         cu.StorageName,
+					OptionPathTemplate:    cu.UploadPathTmpl,
+					OptionDeleteAfter:     cu.DeleteAfterUpload,
+					OptionDeleteAllAfter:  cu.DeleteAllAfterUpload,
+					OptionUploadTiming:    "after_process", // 手动上传无后续处理阶段，始终允许删除标记（不继承全局 upload_timing）
+					OptionFileTypes:       []string{string(FileTypeVideo), string(FileTypeCover)},
 					OptionUploadSubtitles: cu.UploadSubtitles,
 				},
 			},
@@ -699,9 +832,9 @@ func (m *Manager) EnqueueUploadTask(absPaths []string) (enqueued int, skipped []
 
 		recordInfo := RecordInfo{
 			LiveID:      types.LiveID(ManualUploadLiveID),
-			Platform:    platform,              // 用于上传路径模板：{{ .Platform }}
-			HostName:    hostName,              // 用于上传路径模板：{{ .HostName }}
-			RoomName:    "",                    // 手动上传无房间名，不影响路径模板
+			Platform:    platform,               // 用于上传路径模板：{{ .Platform }}
+			HostName:    hostName,               // 用于上传路径模板：{{ .HostName }}
+			RoomName:    "",                     // 手动上传无房间名，不影响路径模板
 			DisplayName: filepath.Base(absPath), // 任务列表展示文件名
 			StartTime:   info.ModTime(),
 		}

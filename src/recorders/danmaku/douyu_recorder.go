@@ -73,20 +73,41 @@ func (r *DouyuDanmakuRecorder) Start(ctx context.Context) error {
 		return err
 	}
 
+	r.stopDone = make(chan struct{})
 	r.running = true
 	r.logger.Info("斗鱼弹幕录制已启动")
 
 	return nil
 }
 
-// Stop 停止弹幕录制
+// Stop 停止弹幕录制；并发调用方均会等待所有弹幕文件刷盘关闭后再返回。
 func (r *DouyuDanmakuRecorder) Stop() {
-	w := r.stopBase()
+	r.mu.Lock()
+	if !r.running {
+		done := r.stopDone
+		r.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	r.running = false
+	w := r.writers
+	r.writers = nil
 	c := r.client
 	r.client = nil
+	done := r.stopDone
+	r.mu.Unlock()
+
 	if c != nil {
 		c.Stop()
 	}
+	r.eventsWg.Wait()
 	r.closeWriters(w)
-	r.logger.Infof("斗鱼弹幕录制已停止，共录制 %d 条弹幕，输出文件: %v", r.GetCount(), r.OutputFiles())
+	if done != nil {
+		close(done)
+	}
+	if r.logger != nil {
+		r.logger.Infof("斗鱼弹幕录制已停止，共录制 %d 条弹幕，输出文件: %v", r.GetCount(), r.OutputFiles())
+	}
 }
