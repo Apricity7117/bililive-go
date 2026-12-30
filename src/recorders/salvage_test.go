@@ -687,7 +687,7 @@ func TestTryRecordSalvage_LegacyCustomCommandFfmpegNotInterruptedByClosedStop(t 
 
 		r.tryRecord(ctx)
 
-		want := roomFFmpeg + "|" + filepath.Join(outDir, "legacy.flv")
+		want := roomFFmpeg + "|" + filepath.Join(outDir, "videos", "legacy.flv")
 		content, err := waitForFileContent(t, markerFile, want, 2*time.Second)
 		if err != nil {
 			t.Fatalf("legacy custom_commandline 未执行（日志: %s）: %v", logger.GetLogs(), err)
